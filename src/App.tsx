@@ -13,9 +13,11 @@ import {
   recordMatchWinner,
   simulateCpuMatch,
 } from './game/tournament';
+import { useInputRuntimeLifecycle } from './game/input';
 import { AppScreen, ArenaId, CharacterId, Difficulty, GameMode } from './game/types';
 
 export default function App() {
+  useInputRuntimeLifecycle();
   const [screen, setScreen] = useState<AppScreen>(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
