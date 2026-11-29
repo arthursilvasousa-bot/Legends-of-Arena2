@@ -25,7 +25,44 @@ import { renderParticles, renderProjectilesAndHazards } from '../game/pixelEffec
 import { renderFighter } from '../game/pixelSprites';
 import { ARENAS, CHARACTERS, STAGE_HEIGHT, STAGE_WIDTH } from '../game/roster';
 import { ArenaId, CharacterId, Difficulty, GameMode, InputState, MatchState, RoundPhase } from '../game/types';
+import {
+  CombatInputRouter,
+  applyKeyboardKeyDown,
+  getInstalledInputRuntime,
+  type CombatInputRouterPublicView,
+  type KeyboardQueues,
+} from '../game/input';
 import { PixelPortrait } from './PixelPortrait';
+import { GamepadConfigPanel } from './GamepadConfigPanel';
+import type { DeviceSessionRecord } from '../game/input/types';
+
+function isP1MovementCode(code: string): boolean {
+  return code === 'KeyA' || code === 'KeyD' || code === 'KeyW' || code === 'KeyS' || code === 'KeyH' || code === 'KeyY';
+}
+
+function isP1ActionCode(code: string, mode: GameMode): boolean {
+  if (code === 'KeyF' || code === 'KeyG' || code === 'KeyE' || code === 'KeyR' || code === 'KeyT' || code === 'KeyU') return true;
+  if (mode === 'arcade' && /^Digit[1-4]$/.test(code)) return true;
+  if (mode === 'arcade' && /^Numpad[1-4]$/.test(code)) return true;
+  return false;
+}
+
+function isP2MovementCode(code: string): boolean {
+  return (
+    code === 'ArrowLeft' ||
+    code === 'ArrowRight' ||
+    code === 'ArrowUp' ||
+    code === 'ArrowDown' ||
+    code === 'Digit3' ||
+    code === 'Numpad3' ||
+    code === 'Digit6' ||
+    code === 'Numpad6'
+  );
+}
+
+function isP2ActionCode(code: string): boolean {
+  return /^Digit[0-7]$/.test(code) || /^Numpad[0-7]$/.test(code);
+}
 
 interface FightArenaProps {
   mode: GameMode;
@@ -196,8 +233,15 @@ export function FightArena({
   const visualEffectsEnabledRef = useRef(visualEffectsEnabled);
   visualEffectsEnabledRef.current = visualEffectsEnabled;
   const heldCodesRef = useRef<Set<string>>(new Set());
-  const p1QueueRef = useRef<Partial<InputState>>({});
-  const p2QueueRef = useRef<Partial<InputState>>({});
+  const keyboardQueuesRef = useRef<KeyboardQueues>({ p1: {}, p2: {} });
+  const combatRouterRef = useRef<CombatInputRouter | null>(null);
+  if (!combatRouterRef.current) {
+    combatRouterRef.current = new CombatInputRouter({ mode });
+  }
+  const [controllerUi, setControllerUi] = useState<CombatInputRouterPublicView | null>(null);
+  const [pendingAssignSession, setPendingAssignSession] = useState<string | null>(null);
+  const [configSession, setConfigSession] = useState<DeviceSessionRecord | null>(null);
+  const [p1GamepadActive, setP1GamepadActive] = useState(false);
   const touchHeldRef = useRef<{
     left: boolean;
     right: boolean;
@@ -216,22 +260,51 @@ export function FightArena({
 
   const syncPaused = useCallback(
     (next: boolean) => {
+      const router = combatRouterRef.current;
+      if (!next && router && !router.canResume()) {
+        return;
+      }
+      router?.setAssignmentAllowed(next);
+      if (next) {
+        router?.onPause();
+        router?.clearKeyboardQueues(keyboardQueuesRef.current);
+        heldCodesRef.current.clear();
+      } else if (router && !router.requestResume()) {
+        return;
+      }
       pausedRef.current = next;
       setIsPaused(next);
       onPauseChange(next);
+      if (!next) {
+        setConfigSession(null);
+      }
       if (next) {
-        heldCodesRef.current.clear();
+        const rt = getInstalledInputRuntime();
+        setControllerUi(router?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
       }
     },
     [onPauseChange]
   );
 
+  useEffect(() => {
+    combatRouterRef.current?.setMode(mode);
+  }, [mode]);
+
+  useEffect(() => {
+    combatRouterRef.current?.onMatchBegin();
+    combatRouterRef.current?.attachToRuntime(getInstalledInputRuntime());
+    return () => {
+      combatRouterRef.current?.dispose();
+    };
+  }, []);
+
   const handleRestartMatch = useCallback(() => {
     soundEngine.playUiConfirm();
     matchRef.current = createMatchState(p1Char, p2Char, arenaId, mode, difficulty);
     heldCodesRef.current.clear();
-    p1QueueRef.current = {};
-    p2QueueRef.current = {};
+    combatRouterRef.current?.clearKeyboardQueues(keyboardQueuesRef.current);
+    combatRouterRef.current?.onMatchBegin();
+    setP1GamepadActive(combatRouterRef.current?.usesGamepad(1) ?? false);
     syncPaused(false);
     setHud({
       roundNumber: 1,
@@ -314,36 +387,29 @@ export function FightArena({
 
       if (pausedRef.current) return;
 
+      const router = combatRouterRef.current;
+      const mMode = matchRef.current.mode;
+      const p1Kb = !router?.usesGamepad(1);
+      const p2Kb = mMode !== 'arcade' && !router?.usesGamepad(2);
+
+      const trackHeld =
+        (p1Kb && (isP1MovementCode(e.code) || isP1ActionCode(e.code, mMode))) ||
+        (p2Kb && (isP2MovementCode(e.code) || isP2ActionCode(e.code)));
+
+      if (!trackHeld) return;
+
       const isNew = !heldCodesRef.current.has(e.code);
       heldCodesRef.current.add(e.code);
       if (!isNew) return;
 
       soundEngine.unlock();
 
-      // P1 One-Shot Actions
-      if (e.code === 'KeyF') p1QueueRef.current.punchPressed = true;
-      if (e.code === 'KeyG') p1QueueRef.current.kickPressed = true;
-      if (e.code === 'KeyE') p1QueueRef.current.grabPressed = true;
-      if (e.code === 'KeyR') p1QueueRef.current.special1Pressed = true;
-      if (e.code === 'KeyT') p1QueueRef.current.special2Pressed = true;
-      if (e.code === 'KeyY') p1QueueRef.current.special3Pressed = true;
-      if (e.code === 'KeyU') p1QueueRef.current.special4Pressed = true;
+      let target: 1 | 2 | 'none' = 'none';
+      if (p1Kb && (isP1MovementCode(e.code) || isP1ActionCode(e.code, mMode))) target = 1;
+      else if (p2Kb && (isP2MovementCode(e.code) || isP2ActionCode(e.code))) target = 2;
 
-      if (matchRef.current.mode === 'arcade') {
-        // Keys 1-4 trigger Specials 1-4 in 1P Arcade mode
-        if (e.code === 'Digit1' || e.code === 'Numpad1') p1QueueRef.current.special1Pressed = true;
-        if (e.code === 'Digit2' || e.code === 'Numpad2') p1QueueRef.current.special2Pressed = true;
-        if (e.code === 'Digit3' || e.code === 'Numpad3') p1QueueRef.current.special3Pressed = true;
-        if (e.code === 'Digit4' || e.code === 'Numpad4') p1QueueRef.current.special4Pressed = true;
-      } else {
-        // P2 One-Shot Actions in 2P Versus mode (top row digits & Numpad)
-        if (e.code === 'Digit1' || e.code === 'Numpad1') p2QueueRef.current.punchPressed = true;
-        if (e.code === 'Digit2' || e.code === 'Numpad2') p2QueueRef.current.kickPressed = true;
-        if (e.code === 'Digit0' || e.code === 'Numpad0') p2QueueRef.current.grabPressed = true;
-        if (e.code === 'Digit4' || e.code === 'Numpad4') p2QueueRef.current.special1Pressed = true;
-        if (e.code === 'Digit5' || e.code === 'Numpad5') p2QueueRef.current.special2Pressed = true;
-        if (e.code === 'Digit6' || e.code === 'Numpad6') p2QueueRef.current.special3Pressed = true;
-        if (e.code === 'Digit7' || e.code === 'Numpad7') p2QueueRef.current.special4Pressed = true;
+      if (target !== 'none') {
+        applyKeyboardKeyDown(e.code, mMode, keyboardQueuesRef.current, target);
       }
     };
 
@@ -396,28 +462,37 @@ export function FightArena({
       const globalTime = (now - start) / 1000;
       const state = matchRef.current;
 
+      const router = combatRouterRef.current;
+      if (router?.consumePauseRequest() && !pausedRef.current && state.roundPhase !== 'match_over') {
+        syncPaused(true);
+        const rt = getInstalledInputRuntime();
+        setControllerUi(router.getPublicView(rt?.getView()?.registry ?? null));
+      }
+
       if (!pausedRef.current) {
         const held = heldCodesRef.current;
         const tHeld = touchHeldRef.current;
 
-        const p1Input: InputState = {
-          ...createEmptyInput(),
-          left: held.has('KeyA') || tHeld.left,
-          right: held.has('KeyD') || tHeld.right,
-          up: held.has('KeyW') || tHeld.up,
-          down: held.has('KeyS') || tHeld.down,
-          block: held.has('KeyH') || tHeld.block,
-          special3Held:
-            held.has('KeyY') ||
-            (state.mode === 'arcade' && (held.has('Digit3') || held.has('Numpad3'))) ||
-            tHeld.special3,
-          ...p1QueueRef.current,
-        };
-        p1QueueRef.current = {};
+        const p1Input: InputState = router
+          ? router.buildPlayerInput(1, held, keyboardQueuesRef.current, tHeld)
+          : {
+              ...createEmptyInput(),
+              left: held.has('KeyA') || tHeld.left,
+              right: held.has('KeyD') || tHeld.right,
+              up: held.has('KeyW') || tHeld.up,
+              down: held.has('KeyS') || tHeld.down,
+              block: held.has('KeyH') || tHeld.block,
+              special3Held:
+                held.has('KeyY') ||
+                (state.mode === 'arcade' && (held.has('Digit3') || held.has('Numpad3'))) ||
+                tHeld.special3,
+            };
 
         let p2Input: InputState;
         if (state.mode === 'arcade') {
           p2Input = computeAiInputs(state, dt);
+        } else if (router) {
+          p2Input = router.buildPlayerInput(2, held, keyboardQueuesRef.current, null);
         } else {
           p2Input = {
             ...createEmptyInput(),
@@ -427,10 +502,8 @@ export function FightArena({
             down: held.has('ArrowDown'),
             block: held.has('Digit3') || held.has('Numpad3'),
             special3Held: held.has('Digit6') || held.has('Numpad6'),
-            ...p2QueueRef.current,
           };
         }
-        p2QueueRef.current = {};
 
         stepMatch(state, p1Input, p2Input, dt);
 
@@ -564,6 +637,7 @@ export function FightArena({
 
         if (state.roundPhase === 'match_over' && state.winnerSlot && !reportedMatchOver) {
           reportedMatchOver = true;
+          combatRouterRef.current?.onMatchEnd();
           const scoreLabel =
             state.winnerSlot === 1
               ? `${state.f1.roundsWon} - ${state.f2.roundsWon}`
@@ -607,7 +681,7 @@ export function FightArena({
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [onMatchOver]);
+  }, [onMatchOver, syncPaused]);
 
   const p1Def = CHARACTERS[p1Char];
   const p2Def = CHARACTERS[p2Char];
@@ -615,13 +689,16 @@ export function FightArena({
   const winnerDef = hud.winnerSlot === 1 ? p1Def : hud.winnerSlot === 2 ? p2Def : null;
 
   const setTouchDir = (key: keyof typeof touchHeldRef.current, val: boolean) => {
+    if (pausedRef.current) return;
+    if (!combatRouterRef.current?.p1TouchCombatEnabled()) return;
     soundEngine.unlock();
     touchHeldRef.current[key] = val;
   };
 
   const triggerP1Action = (key: keyof InputState) => {
+    if (!combatRouterRef.current?.p1TouchCombatEnabled()) return;
     soundEngine.unlock();
-    (p1QueueRef.current as Record<string, boolean>)[key] = true;
+    (keyboardQueuesRef.current.p1 as Record<string, boolean>)[key] = true;
   };
 
   return (
@@ -1084,7 +1161,7 @@ export function FightArena({
       </div>
 
       {/* ON-SCREEN TOUCH CONTROLS (Shown on mobile/touch or when toggled) */}
-      {showTouch && hud.roundPhase !== 'match_over' && !isPaused && (
+      {showTouch && !p1GamepadActive && hud.roundPhase !== 'match_over' && !isPaused && (
         <div
           data-testid="touch-controls"
           className="w-full max-w-[1440px] px-2 sm:px-3 py-2 flex items-center justify-between gap-2 bg-[#110c1b] border-t-2 border-[#2d2142] shrink-0"
@@ -1242,10 +1319,164 @@ export function FightArena({
             </div>
             <h2 className="font-arcade text-2xl text-white mb-5">PAUSA</h2>
 
+            {(controllerUi?.recoveryPending.length ?? 0) > 0 && (
+              <ul className="text-sm text-amber-300 mb-3 border border-amber-600/50 bg-amber-950/40 px-3 py-2 text-left space-y-1">
+                {controllerUi?.recoveryPending.map((r) => (
+                  <li key={r.slot}>• {r.message}</li>
+                ))}
+              </ul>
+            )}
+
+            <div className="text-left border border-[#3c2d57] bg-[#191127] p-3 mb-4 text-xs text-slate-200">
+              <div className="flex items-center gap-2 font-bold uppercase text-amber-400 mb-2">
+                <Gamepad2 className="w-4 h-4" />
+                Controles
+              </div>
+              <p className="text-slate-400 mb-2">
+                P1: {controllerUi?.p1.source === 'gamepad' ? 'Gamepad' : 'Teclado'} · P2:{' '}
+                {mode === 'arcade' ? 'IA' : controllerUi?.p2.source === 'gamepad' ? 'Gamepad' : 'Teclado'}
+              </p>
+              {(controllerUi?.availableSessions.length ?? 0) === 0 ? (
+                <p className="text-slate-500">Nenhum gamepad detectado.</p>
+              ) : (
+                <ul className="space-y-1 mb-2 max-h-28 overflow-y-auto">
+                  {controllerUi?.availableSessions.map((s) => (
+                    <li key={s.sessionId} className="flex flex-wrap items-center gap-2">
+                      <span className="truncate flex-1 min-w-0">{s.label}</span>
+                      {!s.profileAccepted && !s.recommendedModern && (
+                        <span className="text-rose-300 text-[10px]">configurar perfil</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const rt = getInstalledInputRuntime();
+                          const rec = rt
+                            ?.getView()
+                            .registry.sessions.find((r) => r.sessionId === s.sessionId);
+                          if (rec) setConfigSession(rec);
+                        }}
+                        className="px-2 py-0.5 border border-amber-600/60 text-[10px] uppercase cursor-pointer"
+                      >
+                        Configurar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!s.profileAccepted}
+                        onClick={() => {
+                          const rt = getInstalledInputRuntime();
+                          const reg = rt?.getView().registry;
+                          if (!reg || !combatRouterRef.current) return;
+                          if (combatRouterRef.current.queueGamepadAssignment(1, s.sessionId, reg)) {
+                            setPendingAssignSession(s.sessionId);
+                          }
+                        }}
+                        className="px-2 py-0.5 border border-[#493769] bg-[#221836] hover:bg-[#2d2047] disabled:opacity-40 cursor-pointer"
+                      >
+                        P1
+                      </button>
+                      {mode !== 'arcade' && (
+                        <button
+                          type="button"
+                          disabled={!s.profileAccepted}
+                          onClick={() => {
+                            const rt = getInstalledInputRuntime();
+                            const reg = rt?.getView().registry;
+                            if (!reg || !combatRouterRef.current) return;
+                            if (combatRouterRef.current.queueGamepadAssignment(2, s.sessionId, reg)) {
+                              setPendingAssignSession(s.sessionId);
+                            }
+                          }}
+                          className="px-2 py-0.5 border border-[#493769] bg-[#221836] hover:bg-[#2d2047] disabled:opacity-40 cursor-pointer"
+                        >
+                          P2
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    combatRouterRef.current?.assignKeyboard(1);
+                    setP1GamepadActive(false);
+                    setPendingAssignSession(null);
+                    const rt = getInstalledInputRuntime();
+                    setControllerUi(combatRouterRef.current?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
+                  }}
+                  className="px-2 py-1 border border-[#493769] bg-[#221836] text-[10px] uppercase cursor-pointer"
+                >
+                  P1 Teclado
+                </button>
+                {mode !== 'arcade' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      combatRouterRef.current?.assignKeyboard(2);
+                      setPendingAssignSession(null);
+                      const rt = getInstalledInputRuntime();
+                      setControllerUi(combatRouterRef.current?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
+                    }}
+                    className="px-2 py-1 border border-[#493769] bg-[#221836] text-[10px] uppercase cursor-pointer"
+                  >
+                    P2 Teclado
+                  </button>
+                )}
+                {pendingAssignSession && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rt = getInstalledInputRuntime();
+                      const reg = rt?.getView().registry;
+                      if (reg && combatRouterRef.current?.confirmPendingAssignment(reg)) {
+                        setP1GamepadActive(combatRouterRef.current.usesGamepad(1));
+                        setPendingAssignSession(null);
+                        heldCodesRef.current.clear();
+                        setControllerUi(combatRouterRef.current.getPublicView(reg));
+                      }
+                    }}
+                    className="px-2 py-1 border border-amber-500 bg-amber-600/20 text-amber-200 text-[10px] uppercase cursor-pointer"
+                  >
+                    Confirmar atribuição
+                  </button>
+                )}
+              </div>
+              {configSession && combatRouterRef.current && (
+                <GamepadConfigPanel
+                  session={configSession}
+                  registry={getInstalledInputRuntime()?.getView().registry ?? {
+                    apiStatus: 'unavailable',
+                    lastQueryMs: 0,
+                    lastError: null,
+                    connectedCount: 0,
+                    sessions: [],
+                    generation: 0,
+                  }}
+                  runtime={getInstalledInputRuntime() ?? null}
+                  router={combatRouterRef.current}
+                  mode={mode}
+                  onClose={() => {
+                    setConfigSession(null);
+                    const rt = getInstalledInputRuntime();
+                    setControllerUi(
+                      combatRouterRef.current?.getPublicView(rt?.getView()?.registry ?? null) ?? null
+                    );
+                  }}
+                  onApplied={() => {
+                    setP1GamepadActive(combatRouterRef.current?.usesGamepad(1) ?? false);
+                    heldCodesRef.current.clear();
+                    combatRouterRef.current?.clearKeyboardQueues(keyboardQueuesRef.current);
+                  }}
+                />
+              )}
+            </div>
+
             <div className="flex flex-col gap-2.5">
               <button
                 type="button"
                 onClick={() => syncPaused(false)}
+                disabled={controllerUi?.canResume === false}
                 className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-[#09070d] font-arcade text-sm font-bold uppercase cursor-pointer"
               >
                 Continuar
