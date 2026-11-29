@@ -39,6 +39,7 @@ describe('inputRelay', () => {
     const s = createInputRelayState('s2');
     s.assignedSlot = 1;
     s.authorized = true;
+    s.transportConnected = true;
     bumpAssignmentGeneration(s, 0);
     s.awaitingRearm = true;
     assert.equal(checkInputTimeout(s, 400, 500), false);

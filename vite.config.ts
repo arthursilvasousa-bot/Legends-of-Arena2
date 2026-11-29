@@ -2,11 +2,43 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import type {Plugin} from 'vite';
 import {defineConfig} from 'vite';
+import {allowViteMobileAdminProxy} from './server/mobile/viteAdminProxyGuard';
+
+function loaMobileAdminLoopbackOnly(): Plugin {
+  return {
+    name: 'loa-mobile-admin-loopback-only',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const pathOnly = req.url?.split('?')[0] ?? '';
+        if (!pathOnly.startsWith('/__loa/mobile')) {
+          next();
+          return;
+        }
+        if (!allowViteMobileAdminProxy(req.socket?.remoteAddress)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Admin bootstrap only from loopback',
+            })
+          );
+          return;
+        }
+        next();
+      });
+    },
+  };
+}
 
 export default defineConfig(() => {
   return {
     plugins: [
+      loaMobileAdminLoopbackOnly(),
       react(),
       tailwindcss(),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -37,6 +69,13 @@ export default defineConfig(() => {
       host: '0.0.0.0',
       port: 3000,
       allowedHosts: true as const,
+      proxy: {
+        '/__loa/mobile': {
+          target: `http://127.0.0.1:${process.env.LOA_MOBILE_PORT ?? '3001'}`,
+          changeOrigin: true,
+          rewrite: (p: string) => p.replace(/^\/__loa\/mobile/, '/__admin'),
+        },
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

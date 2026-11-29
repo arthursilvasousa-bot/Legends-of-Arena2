@@ -105,6 +105,10 @@ export {
   type SlotRecoveryPending,
 } from './combatInputRouter';
 
+export { MobileInputBridge } from './mobile/mobileInputBridge';
+export { MobileHostClient } from './mobile/mobileHostClient';
+export { getMobileHostSession, resetMobileHostSessionForTests } from './mobile/mobileHostSession';
+
 export {
   buildKeyboardP1Input,
   buildKeyboardP2Input,

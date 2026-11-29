@@ -217,6 +217,7 @@ export default function App() {
           onPlayArcade={() => handleOpenSelectWithMode('arcade')}
           onPlayVersus={() => handleOpenSelectWithMode('versus')}
           onOpenTournament={handleOpenTournament}
+          onMenuHome={handleGoToTitle}
         />
       )}
 
@@ -242,6 +243,7 @@ export default function App() {
           onBack={handleGoToTitle}
           onContinue={handleGoToStageSelect}
           onPreviewSound={handlePreviewSound}
+          onMenuHome={handleGoToTitle}
         />
       )}
 
@@ -261,6 +263,7 @@ export default function App() {
           }}
           onFight={handleStartFight}
           onPreviewSound={handlePreviewSound}
+          onMenuHome={handleGoToTitle}
         />
       )}
 
@@ -272,6 +275,7 @@ export default function App() {
           onSimulateMatch={handleSimulateTournamentMatch}
           onResetBracket={() => setTournamentBracket(null)}
           onBackToMenu={handleGoToTitle}
+          onMenuHome={handleGoToTitle}
           onUiSound={(kind) => {
             soundEngine.unlock();
             if (kind === 'select') soundEngine.playUiSelect();

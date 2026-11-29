@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import { MobileHostServer } from '../server';
 import { resolveConfigFromEnv } from '../configuration';
-import { assignAndRearm, NEUTRAL_EDGES, NEUTRAL_HELD, sendEnvelope, waitMessage, waitOpen } from './helpers';
+import { autoPair, NEUTRAL_EDGES, NEUTRAL_HELD, neutralRearm, sendEnvelope, waitMessage, waitOpen } from './helpers';
 
 describe('timeouts', () => {
   let server: MobileHostServer;
@@ -38,18 +38,9 @@ describe('timeouts', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'c' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    const acceptedCtrl = await waitMessage(ctrl);
-    await waitMessage(host);
-    const remoteSessionId = acceptedCtrl.payload.remoteSessionId as string;
-    const gen = await assignAndRearm(host, ctrl, remoteSessionId, 1);
+    const { ctrl, assignmentGeneration } = await autoPair(host, wsUrl(), 1, 'c');
+    const gen = assignmentGeneration;
+    await neutralRearm(host, ctrl, gen);
     now += 10;
     sendEnvelope(ctrl, 'input.frame', {
       seq: 1,

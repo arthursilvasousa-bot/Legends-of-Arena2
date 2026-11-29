@@ -14,6 +14,11 @@ export interface InputRelayState {
   /** Last valid input or assignment window start (ms, server clock). */
   lastInputAt: number;
   lastHeartbeatAt: number;
+  transportConnected: boolean;
+  /** Wall-clock ms when recovery reservation ends; fixed at first transport loss. */
+  recoveryReservedUntil: number | null;
+  recoveryCredentialDigest: Buffer | null;
+  recoveryAttemptCount: number;
 }
 
 export function createInputRelayState(remoteSessionId: string): InputRelayState {
@@ -29,6 +34,10 @@ export function createInputRelayState(remoteSessionId: string): InputRelayState 
     edges: { ...EMPTY_EDGES },
     lastInputAt: 0,
     lastHeartbeatAt: 0,
+    transportConnected: false,
+    recoveryReservedUntil: null,
+    recoveryCredentialDigest: null,
+    recoveryAttemptCount: 0,
   };
 }
 
@@ -115,6 +124,7 @@ export function neutralizeInputState(state: InputRelayState): void {
 
 export function checkInputTimeout(state: InputRelayState, now: number, timeoutMs: number): boolean {
   if (!state.assignedSlot || !state.authorized) return false;
+  if (!state.transportConnected) return false;
   if (state.inputSuspended) return false;
   if (now - state.lastInputAt <= timeoutMs) return false;
   state.inputSuspended = true;

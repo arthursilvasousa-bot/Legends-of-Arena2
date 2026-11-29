@@ -3,7 +3,15 @@ import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import { MobileHostServer } from '../server';
 import { resolveConfigFromEnv } from '../configuration';
-import { assignAndRearm, NEUTRAL_EDGES, NEUTRAL_HELD, sendEnvelope, waitMessage, waitOpen } from './helpers';
+import {
+  autoPair,
+  NEUTRAL_EDGES,
+  NEUTRAL_HELD,
+  neutralRearm,
+  sendEnvelope,
+  waitMessage,
+  waitOpen,
+} from './helpers';
 
 describe('MobileHostServer integration', () => {
   let server: MobileHostServer;
@@ -47,25 +55,10 @@ describe('MobileHostServer integration', () => {
     return ws;
   }
 
-  async function pairController(host: WebSocket) {
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const issued = await waitMessage(host);
-    const code = issued.payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'test-phone' });
-    await waitMessage(ctrl);
-    const pendingOnHost = await waitMessage(host);
-    assert.equal(pendingOnHost.type, 'pair.pending');
-    sendEnvelope(host, 'host.pair.resolve', {
-      pendingId: pendingOnHost.payload.pendingId,
-      accept: true,
-    });
-    const acceptedCtrl = await waitMessage(ctrl);
-    assert.equal(acceptedCtrl.type, 'pair.accepted');
-    await waitMessage(host);
-    const remoteSessionId = acceptedCtrl.payload.remoteSessionId as string;
-    return { ctrl, remoteSessionId };
+  async function pairController(host: WebSocket, slot: 1 | 2 = 1) {
+    const { ctrl, remoteSessionId, assignmentGeneration } = await autoPair(host, wsUrl(), slot, 'test-phone');
+    await neutralRearm(host, ctrl, assignmentGeneration);
+    return { ctrl, remoteSessionId, assignmentGeneration };
   }
 
   it('health endpoint', async () => {
@@ -107,10 +100,9 @@ describe('MobileHostServer integration', () => {
 
   it('pairing approve and assign P1 P2', async () => {
     const host = await connectHost();
-    const c1 = await pairController(host);
-    const c2 = await pairController(host);
-    const gen1 = await assignAndRearm(host, c1.ctrl, c1.remoteSessionId, 1);
-    await assignAndRearm(host, c2.ctrl, c2.remoteSessionId, 2);
+    const c1 = await pairController(host, 1);
+    const c2 = await pairController(host, 2);
+    const gen1 = c1.assignmentGeneration;
     sendEnvelope(c1.ctrl, 'input.frame', {
       seq: 1,
       assignmentGeneration: gen1,
@@ -123,24 +115,23 @@ describe('MobileHostServer integration', () => {
     assert.equal((relay.payload.held as { right: boolean }).right, true);
   });
 
-  it('rejects input before assign', async () => {
+  it('rejects movement before neutral rearm after auto pair', async () => {
     const host = await connectHost();
-    const { ctrl, remoteSessionId } = await pairController(host);
-    void remoteSessionId;
+    const { ctrl, assignmentGeneration } = await autoPair(host, wsUrl(), 1, 'test-phone');
+    void host;
     sendEnvelope(ctrl, 'input.frame', {
       seq: 1,
-      assignmentGeneration: 1,
-      held: NEUTRAL_HELD,
+      assignmentGeneration,
+      held: { left: false, right: true, up: false, down: false, block: false, special3Held: false },
       edges: NEUTRAL_EDGES,
     });
     const err = await waitMessage(ctrl);
-    assert.equal(err.payload.code, 'NOT_ASSIGNED');
+    assert.equal(err.payload.code, 'REARM_REQUIRED');
   });
 
   it('rejects duplicate seq', async () => {
     const host = await connectHost();
-    const { ctrl, remoteSessionId } = await pairController(host);
-    const gen = await assignAndRearm(host, ctrl, remoteSessionId, 1);
+    const { ctrl, assignmentGeneration: gen } = await pairController(host, 1);
     const frame = {
       seq: 5,
       assignmentGeneration: gen,
@@ -156,9 +147,8 @@ describe('MobileHostServer integration', () => {
 
   it('assign conflict on same slot', async () => {
     const host = await connectHost();
-    const c1 = await pairController(host);
-    const c2 = await pairController(host);
-    await assignAndRearm(host, c1.ctrl, c1.remoteSessionId, 1);
+    const c1 = await pairController(host, 1);
+    const c2 = await pairController(host, 2);
     const seen: import('../protocol').WireEnvelope[] = [];
     host.on('message', (data) => seen.push(JSON.parse(String(data)) as import('../protocol').WireEnvelope));
     sendEnvelope(host, 'assign.slot', { remoteSessionId: c2.remoteSessionId, slot: 1 });
@@ -169,11 +159,13 @@ describe('MobileHostServer integration', () => {
 
   it('revoke neutralizes', async () => {
     const host = await connectHost();
-    const { ctrl, remoteSessionId } = await pairController(host);
-    await assignAndRearm(host, ctrl, remoteSessionId, 2);
+    const { ctrl, remoteSessionId } = await pairController(host, 1);
     sendEnvelope(host, 'assign.revoke', { remoteSessionId });
     await waitMessage(host);
-    const revoked = await waitMessage(ctrl);
+    let revoked = await waitMessage(ctrl);
+    for (let i = 0; i < 8 && revoked.type !== 'assign.revoked'; i += 1) {
+      revoked = await waitMessage(ctrl);
+    }
     assert.equal(revoked.type, 'assign.revoked');
   });
 

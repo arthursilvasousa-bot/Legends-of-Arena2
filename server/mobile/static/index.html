@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <title>Legends — Controle Mobile</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" data-ui="disconnected">
+      <header class="hud">
+        <span id="conn-indicator" class="dot off" aria-hidden="true"></span>
+        <span id="status-text">Desconectado</span>
+        <button id="btn-fullscreen" type="button" class="fs-btn hidden" aria-label="Tela cheia">⛶</button>
+      </header>
+
+      <section id="portrait-hint" class="portrait-hint hidden" aria-live="polite">
+        <p>Gire o celular para a horizontal para usar os controles.</p>
+        <p class="portrait-hint-sub">O pareamento continua disponível abaixo.</p>
+      </section>
+
+      <main id="pair-panel" class="panel flow-panel">
+        <h1 class="flow-title">Parear</h1>
+        <label class="field">
+          Código
+          <input id="pair-code" type="text" inputmode="text" maxlength="12" autocomplete="off" />
+        </label>
+        <label class="field">
+          Nome do aparelho
+          <input id="device-label" type="text" maxlength="64" value="Celular" autocomplete="off" />
+        </label>
+        <button id="btn-pair" type="button">Conectar</button>
+        <p id="pair-msg" class="msg"></p>
+      </main>
+
+      <main id="wait-panel" class="panel flow-panel hidden">
+        <p id="wait-text">Aguardando aprovação do host…</p>
+      </main>
+
+      <main id="assign-panel" class="panel flow-panel hidden">
+        <p id="assign-text">Pareado. Aguardando atribuição P1/P2 no computador.</p>
+      </main>
+
+      <main id="lost-panel" class="panel flow-panel hidden">
+        <p id="lost-text">Conexão perdida. Confira a rede e o servidor.</p>
+        <button id="btn-reconnect" type="button" class="btn-secondary">Tentar reconectar</button>
+      </main>
+
+      <main id="recovery-panel" class="panel flow-panel hidden">
+        <p id="recovery-title">Reconectando controle…</p>
+        <p id="recovery-detail" class="msg"></p>
+        <p id="recovery-countdown" class="msg"></p>
+        <button id="btn-recover-now" type="button" class="btn-secondary">Reconectar agora</button>
+        <button id="btn-recover-cancel" type="button" class="btn-secondary">Cancelar e parear novamente</button>
+      </main>
+
+      <section id="controls" class="controls gamepad hidden" aria-label="Controles de combate">
+        <div class="zone stick-zone touch-surface" id="stick-zone">
+          <div id="dpad" class="dpad" aria-label="Direcional">
+            <button type="button" class="pad u" data-held="up" aria-label="Cima">▲</button>
+            <button type="button" class="pad l" data-held="left" aria-label="Esquerda">◀</button>
+            <button type="button" class="pad r" data-held="right" aria-label="Direita">▶</button>
+            <button type="button" class="pad d" data-held="down" aria-label="Baixo">▼</button>
+          </div>
+        </div>
+        <div class="zone center-zone">
+          <span id="slot-badge" class="slot-badge hidden" aria-live="polite">P1</span>
+          <div class="system-buttons" aria-label="Sistema">
+            <button type="button" class="btn-system touch-surface" data-edge="openMenuPressed" aria-label="Menu">MENU</button>
+            <button type="button" class="btn-system touch-surface" data-edge="selectPressed" aria-label="Selecionar">SELECT</button>
+          </div>
+        </div>
+        <div class="zone face-zone touch-surface" id="face-zone">
+          <div class="specials" aria-label="Golpes especiais">
+            <button type="button" class="btn spec s1" data-edge="special1Pressed">S1</button>
+            <button type="button" class="btn spec s2" data-edge="special2Pressed">S2</button>
+            <button type="button" class="btn spec s3" data-edge="special3Pressed" data-held="special3Held">S3</button>
+            <button type="button" class="btn spec s4" data-edge="special4Pressed">S4</button>
+          </div>
+          <div class="diamond" aria-label="Ataques">
+            <button type="button" class="btn face d" data-held="block" aria-label="Defender">D</button>
+            <button type="button" class="btn face c" data-edge="grabPressed" aria-label="Agarrar">C</button>
+            <button type="button" class="btn face a" data-edge="punchPressed" aria-label="Soco">A</button>
+            <button type="button" class="btn face b" data-edge="kickPressed" aria-label="Chute">B</button>
+          </div>
+        </div>
+      </section>
+
+      <footer id="banner" class="banner hidden" role="status"></footer>
+      <pre id="mobile-diag-panel" class="mobile-diag hidden" aria-live="polite" aria-label="Diagnóstico runtime"></pre>
+    </div>
+    <script src="messageId.js"></script>
+    <script src="mobileRuntimeDiag.js"></script>
+    <script src="controller.js" defer></script>
+  </body>
+</html>

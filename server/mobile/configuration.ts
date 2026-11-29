@@ -12,8 +12,11 @@ export const DEFAULT_MSG_RATE_PER_SEC = 60;
 export const DEFAULT_MSG_BURST = 120;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 3_000;
 export const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
+export const DEFAULT_PENDING_PAIR_CONNECTION_TIMEOUT_MS = DEFAULT_PAIR_CODE_TTL_MS;
+export const DEFAULT_MAX_MISSED_TRANSPORT_PINGS = 3;
 export const DEFAULT_INPUT_TIMEOUT_MS = 500;
 export const DEFAULT_INPUT_SYNC_INTERVAL_MS = 100;
+export const DEFAULT_SESSION_RECOVERY_RESERVE_MS = 120_000;
 
 export type Clock = () => number;
 
@@ -38,6 +41,11 @@ export interface MobileServerConfig {
   readonly staticRoot: string | null;
   readonly allowedOrigins: readonly string[];
   readonly anonymousConnectionTimeoutMs: number;
+  readonly pendingPairConnectionTimeoutMs: number;
+  readonly maxMissedTransportPings: number;
+  readonly playLanIPv4: string | null;
+  readonly gameDevPort: number;
+  readonly sessionRecoveryReserveMs: number;
 }
 
 export function generateHostCredential(): string {
@@ -64,6 +72,14 @@ export function resolveConfigFromEnv(overrides: Partial<MobileServerConfig> = {}
       : []);
   const anonymousConnectionTimeoutMs =
     overrides.anonymousConnectionTimeoutMs ?? DEFAULT_CONNECTION_TIMEOUT_MS;
+  const pendingPairConnectionTimeoutMs =
+    overrides.pendingPairConnectionTimeoutMs ?? DEFAULT_PENDING_PAIR_CONNECTION_TIMEOUT_MS;
+  const maxMissedTransportPings =
+    overrides.maxMissedTransportPings ?? DEFAULT_MAX_MISSED_TRANSPORT_PINGS;
+  const playLanIPv4 =
+    overrides.playLanIPv4 ??
+    (process.env.MOBILE_PLAY_LAN_IPV4?.length ? process.env.MOBILE_PLAY_LAN_IPV4 : null);
+  const gameDevPort = overrides.gameDevPort ?? Number(process.env.MOBILE_GAME_DEV_PORT ?? 3000);
 
   return {
     enabled,
@@ -86,5 +102,10 @@ export function resolveConfigFromEnv(overrides: Partial<MobileServerConfig> = {}
     staticRoot: overrides.staticRoot ?? null,
     allowedOrigins,
     anonymousConnectionTimeoutMs,
+    pendingPairConnectionTimeoutMs,
+    maxMissedTransportPings,
+    playLanIPv4,
+    gameDevPort,
+    sessionRecoveryReserveMs: overrides.sessionRecoveryReserveMs ?? DEFAULT_SESSION_RECOVERY_RESERVE_MS,
   };
 }

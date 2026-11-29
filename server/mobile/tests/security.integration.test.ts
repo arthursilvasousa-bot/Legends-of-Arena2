@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import { MobileHostServer } from '../server';
 import { resolveConfigFromEnv } from '../configuration';
-import { sendEnvelope, waitMessage, waitOpen } from './helpers';
+import { autoPair, sendEnvelope, waitMessage, waitOpen } from './helpers';
 
 describe('security and limits', () => {
   let server: MobileHostServer;
@@ -81,7 +81,7 @@ describe('security and limits', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
+    sendEnvelope(host, 'host.pair.code.issue', { authorizedSlot: 1 });
     const issued = await waitMessage(host);
     const ctrl = new WebSocket(wsUrl());
     await waitOpen(ctrl);
@@ -109,16 +109,7 @@ describe('security and limits', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'x' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    await waitMessage(ctrl);
-    await waitMessage(host);
+    const { ctrl } = await autoPair(host, `ws://127.0.0.1:${port}/ws`, 1, 'x');
     sendEnvelope(ctrl, 'heartbeat.ping', {});
     await waitMessage(ctrl);
     now += 2000;
@@ -134,20 +125,7 @@ describe('security and limits', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'c' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    const accepted = await waitMessage(ctrl);
-    await waitMessage(host);
-    const sid = accepted.payload.remoteSessionId as string;
-    sendEnvelope(host, 'assign.slot', { remoteSessionId: sid, slot: 1 });
-    await waitMessage(ctrl);
-    await waitMessage(host);
+    const { ctrl, remoteSessionId: sid } = await autoPair(host, wsUrl(), 1, 'c');
     const closedP = waitMessage(ctrl);
     host.close();
     const closed = await closedP;
@@ -160,25 +138,14 @@ describe('security and limits', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'c' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    const accepted = await waitMessage(ctrl);
-    await waitMessage(host);
-    const sid = accepted.payload.remoteSessionId as string;
-    sendEnvelope(host, 'assign.slot', { remoteSessionId: sid, slot: 1 });
-    await waitMessage(ctrl);
+    const { ctrl, remoteSessionId: sid, assignmentGeneration } = await autoPair(host, wsUrl(), 1, 'c');
     ctrl.close();
     await new Promise((r) => setTimeout(r, 50));
     const ctrl2 = new WebSocket(wsUrl());
     await waitOpen(ctrl2);
     sendEnvelope(ctrl2, 'input.frame', {
       seq: 1,
+      assignmentGeneration,
       held: { left: false, right: false, up: false, down: false, block: false, special3Held: false },
       edges: { punchPressed: true, kickPressed: false, grabPressed: false, special1Pressed: false, special2Pressed: false, special3Pressed: false, special4Pressed: false, pausePressed: false },
     });

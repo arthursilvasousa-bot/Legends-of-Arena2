@@ -10,8 +10,10 @@ export type MessageType =
   | 'host.pair.resolve'
   | 'pair.request'
   | 'pair.pending'
+  | 'pair.auto_assigned'
   | 'pair.rejected'
   | 'pair.accepted'
+  | 'host.pair.code.cancel'
   | 'assign.slot'
   | 'assign.confirmed'
   | 'assign.revoke'
@@ -23,6 +25,12 @@ export type MessageType =
   | 'heartbeat.ping'
   | 'heartbeat.pong'
   | 'session.close'
+  | 'session.recover.request'
+  | 'session.recover.accepted'
+  | 'session.recover.rejected'
+  | 'session.recovery.pending'
+  | 'session.recovery.resumed'
+  | 'session.expired'
   | 'error';
 
 export interface WireEnvelope {
@@ -50,6 +58,11 @@ export interface MobileEdgeState {
   special3Pressed: boolean;
   special4Pressed: boolean;
   pausePressed: boolean;
+  confirmPressed: boolean;
+  backPressed: boolean;
+  selectPressed: boolean;
+  startPressed: boolean;
+  openMenuPressed: boolean;
 }
 
 export const EMPTY_HELD: MobileHeldState = Object.freeze({
@@ -70,6 +83,11 @@ export const EMPTY_EDGES: MobileEdgeState = Object.freeze({
   special3Pressed: false,
   special4Pressed: false,
   pausePressed: false,
+  confirmPressed: false,
+  backPressed: false,
+  selectPressed: false,
+  startPressed: false,
+  openMenuPressed: false,
 });
 
 export function createEnvelope(

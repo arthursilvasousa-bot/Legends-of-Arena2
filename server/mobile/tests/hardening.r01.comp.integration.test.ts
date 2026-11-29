@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 import { MobileHostServer } from '../server';
 import { resolveConfigFromEnv } from '../configuration';
-import { assignAndRearm, NEUTRAL_EDGES, NEUTRAL_HELD, sendEnvelope, waitMessage, waitOpen } from './helpers';
+import { assignAndRearm, autoPair, NEUTRAL_EDGES, NEUTRAL_HELD, sendEnvelope, waitMessage, waitOpen } from './helpers';
 
 describe('R01-COMP hardening', () => {
   let server: MobileHostServer;
@@ -42,22 +42,23 @@ describe('R01-COMP hardening', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
+    sendEnvelope(host, 'host.pair.code.issue', { authorizedSlot: 1 });
+    const issued = await waitMessage(host);
+    const code = String(issued.payload.pairCode);
     const ctrl1 = new WebSocket(wsUrl());
     await waitOpen(ctrl1);
     sendEnvelope(ctrl1, 'pair.request', { pairCode: code, deviceLabel: 'c1' });
+    const accepted = await waitMessage(ctrl1);
+    assert.equal(accepted.type, 'pair.accepted');
     await waitMessage(ctrl1);
-    const pending1 = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending1.payload.pendingId, accept: true });
-    const accepted1 = await waitMessage(ctrl1);
     await waitMessage(host);
+    const sid1 = String(accepted.payload.remoteSessionId);
     const ctrl2 = new WebSocket(wsUrl());
     await waitOpen(ctrl2);
     sendEnvelope(ctrl2, 'pair.request', { pairCode: code, deviceLabel: 'c2' });
     const rejected = await waitMessage(ctrl2);
     assert.equal(rejected.type, 'pair.rejected');
-    return { host, ctrl1, sid1: accepted1.payload.remoteSessionId as string, code };
+    return { host, ctrl1, sid1, code };
   }
 
   it('host disconnect frees slots and blocks relay (FIX-07)', async () => {
@@ -82,17 +83,7 @@ describe('R01-COMP hardening', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'c' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    const accepted = await waitMessage(ctrl);
-    await waitMessage(host);
-    const sid = accepted.payload.remoteSessionId as string;
+    const { ctrl, remoteSessionId: sid } = await autoPair(host, wsUrl(), 1, 'c');
     const gen = await assignAndRearm(host, ctrl, sid, 1);
     sendEnvelope(ctrl, 'input.frame', {
       seq: 1,
@@ -104,24 +95,16 @@ describe('R01-COMP hardening', () => {
     assert.equal(err.payload.code, 'GEN_MISMATCH');
   });
 
-  it('rejects duplicate pair resolve (FIX-02)', async () => {
+  it('rejects legacy pair.resolve when pending queue empty (FIX-02)', async () => {
     const host = new WebSocket(wsUrl());
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'c' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    await waitMessage(ctrl);
-    await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
+    await autoPair(host, wsUrl(), 1, 'c');
+    sendEnvelope(host, 'host.pair.resolve', { pendingId: 'missing-id', accept: true });
     const err = await waitMessage(host);
     assert.equal(err.payload.code, 'PAIR_INVALID');
+    host.close();
   });
 
   it('serves static files with correct MIME and blocks traversal (FIX-09)', async () => {
@@ -161,20 +144,7 @@ describe('R01-COMP hardening', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'c' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    const accepted = await waitMessage(ctrl);
-    await waitMessage(host);
-    const sid = accepted.payload.remoteSessionId as string;
-    sendEnvelope(host, 'assign.slot', { remoteSessionId: sid, slot: 1 });
-    await waitMessage(ctrl);
-    await waitMessage(host);
+    await autoPair(host, wsUrl(), 1, 'c');
     now += 600;
     server.runMaintenanceTick();
     const suspended = await waitMessage(host);

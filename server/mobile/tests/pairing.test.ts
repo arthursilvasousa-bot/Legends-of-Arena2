@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { PairingManager } from '../pairing';
 
 describe('PairingManager', () => {
-  it('expires codes', () => {
+  it('expires authorized codes', () => {
     let t = 0;
     const pm = new PairingManager({
       clock: () => t,
@@ -12,11 +12,11 @@ describe('PairingManager', () => {
       attemptWindowMs: 60_000,
       maxPending: 4,
     });
-    const { code } = pm.issueCode();
+    const { code } = pm.issueAuthorizedCode(1, 'host-x');
     t = 200;
-    const r = pm.requestPair(code, 'x', 'conn');
+    const r = pm.consumeAuthorizedPair(code, 'host-x', 'x', 'conn');
     assert.equal(r.ok, false);
-    assert.equal(r.reason, 'EXPIRED');
+    if (!r.ok) assert.equal(r.reason, 'EXPIRED');
   });
 
   it('limits attempts per connection', () => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import WebSocket from 'ws';
 import { MobileHostServer } from '../server';
 import { resolveConfigFromEnv } from '../configuration';
-import { assignAndRearm, NEUTRAL_EDGES, sendEnvelope, waitMessage, waitOpen } from './helpers';
+import { assignAndRearm, autoPair, NEUTRAL_EDGES, sendEnvelope, waitMessage, waitOpen } from './helpers';
 
 describe('R01 hardening', () => {
   let server: MobileHostServer;
@@ -38,7 +38,8 @@ describe('R01 hardening', () => {
     await waitOpen(ctrl);
     sendEnvelope(ctrl, 'pair.request', { pairCode: 'ABCD1234', deviceLabel: 'x' });
     const err = await waitMessage(ctrl);
-    assert.equal(err.payload.code, 'HOST_UNAVAILABLE');
+    assert.equal(err.type, 'pair.rejected');
+    assert.equal(err.payload.errorCode, 'HOST_UNAVAILABLE');
   });
 
   it('invalidates authorization after host disconnect', async () => {
@@ -46,18 +47,8 @@ describe('R01 hardening', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
-    const code = (await waitMessage(host)).payload.pairCode as string;
-    const ctrl = new WebSocket(wsUrl());
-    await waitOpen(ctrl);
-    sendEnvelope(ctrl, 'pair.request', { pairCode: code, deviceLabel: 'c' });
-    await waitMessage(ctrl);
-    const pending = await waitMessage(host);
-    sendEnvelope(host, 'host.pair.resolve', { pendingId: pending.payload.pendingId, accept: true });
-    const accepted = await waitMessage(ctrl);
-    await waitMessage(host);
-    const sid = accepted.payload.remoteSessionId as string;
-    const gen = await assignAndRearm(host, ctrl, sid, 1);
+    const { ctrl, remoteSessionId: sid, assignmentGeneration: gen } = await autoPair(host, wsUrl(), 1, 'c');
+    await assignAndRearm(host, ctrl, sid, 1);
     host.close();
     await waitMessage(ctrl);
     sendEnvelope(ctrl, 'input.frame', {
@@ -75,7 +66,7 @@ describe('R01 hardening', () => {
     await waitOpen(host);
     sendEnvelope(host, 'host.register', { hostInstanceId: 'h', credential: cred });
     await waitMessage(host);
-    sendEnvelope(host, 'host.pair.code.issue', {});
+    sendEnvelope(host, 'host.pair.code.issue', { authorizedSlot: 1 });
     const code = (await waitMessage(host)).payload.pairCode as string;
     host.close();
     await new Promise((r) => setTimeout(r, 50));

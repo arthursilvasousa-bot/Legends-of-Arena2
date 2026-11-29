@@ -1,10 +1,22 @@
 import { Gamepad2, Shield, Swords } from 'lucide-react';
+import { navFocusClass, useNavigationSurface } from '../game/navigation';
 
 interface HowToPlayModalProps {
   onClose: () => void;
+  onMenuHome?: () => void;
 }
 
-export function HowToPlayModal({ onClose }: HowToPlayModalProps) {
+export function HowToPlayModal({ onClose, onMenuHome }: HowToPlayModalProps) {
+  useNavigationSurface(
+    'howto_modal',
+    {
+      authority: 'p1',
+      onSelect: () => onClose(),
+      onOpenMenu: () => (onMenuHome ? onMenuHome() : onClose()),
+      onBack: () => onClose(),
+    },
+    [onClose, onMenuHome]
+  );
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-6 bg-[#070510]/80"
@@ -23,7 +35,10 @@ export function HowToPlayModal({ onClose }: HowToPlayModalProps) {
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1 bg-[#1e1630] border border-[#4c3870] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-200 cursor-pointer"
+            className={navFocusClass(
+              true,
+              'px-3 py-1 bg-[#1e1630] border border-[#4c3870] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-200 cursor-pointer'
+            )}
           >
             ESC · Fechar
           </button>

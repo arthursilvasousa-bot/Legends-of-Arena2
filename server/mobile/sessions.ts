@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { InputRelayState } from './inputRelay';
 import { createInputRelayState } from './inputRelay';
+import { EMPTY_EDGES } from './protocol';
+import { digestRecoveryCredential, issueRecoveryCredential } from './recoveryCredentials';
 
-export type ConnectionRole = 'none' | 'host' | 'controller';
+export type ConnectionRole = 'none' | 'host' | 'pairing' | 'controller';
 
 export interface ConnectionRecord {
   readonly connectionId: string;
@@ -12,6 +14,7 @@ export interface ConnectionRecord {
   connectedAt: number;
   remoteAddress: string | null;
   wsAlive: boolean;
+  missedTransportPings: number;
 }
 
 export class SessionManager {
@@ -29,6 +32,7 @@ export class SessionManager {
       connectedAt,
       remoteAddress,
       wsAlive: true,
+      missedTransportPings: 0,
     };
     this.connections.set(connectionId, rec);
     return rec;
@@ -55,6 +59,12 @@ export class SessionManager {
     this.hostConnectionId = null;
   }
 
+  markPairingAwaitingApproval(connectionId: string): void {
+    const rec = this.connections.get(connectionId);
+    if (!rec) return;
+    rec.role = 'pairing';
+  }
+
   authorizeSession(remoteSessionId: string, connectionId: string): InputRelayState {
     let session = this.sessions.get(remoteSessionId);
     if (!session) {
@@ -62,6 +72,8 @@ export class SessionManager {
       this.sessions.set(remoteSessionId, session);
     }
     session.authorized = true;
+    session.transportConnected = true;
+    session.recoveryReservedUntil = null;
     const conn = this.connections.get(connectionId);
     if (conn) {
       conn.role = 'controller';
@@ -70,11 +82,26 @@ export class SessionManager {
     return session;
   }
 
-  assignSlot(remoteSessionId: string, slot: 1 | 2): 'ok' | 'CONFLICT' | 'UNKNOWN' {
+  assignSlot(
+    remoteSessionId: string,
+    slot: 1 | 2,
+    now = 0
+  ): 'ok' | 'CONFLICT' | 'UNKNOWN' | 'RESERVED' {
     const session = this.sessions.get(remoteSessionId);
     if (!session || !session.authorized) return 'UNKNOWN';
     const otherSlot = this.slotToSession.get(slot);
-    if (otherSlot && otherSlot !== remoteSessionId) return 'CONFLICT';
+    if (otherSlot && otherSlot !== remoteSessionId) {
+      const other = this.sessions.get(otherSlot);
+      if (
+        other &&
+        other.recoveryReservedUntil !== null &&
+        other.recoveryReservedUntil > now &&
+        !other.transportConnected
+      ) {
+        return 'RESERVED';
+      }
+      return 'CONFLICT';
+    }
     if (session.assignedSlot && session.assignedSlot !== slot) return 'CONFLICT';
     if (session.assignedSlot === slot) return 'ok';
     for (const [s, id] of this.slotToSession) {
@@ -95,17 +122,12 @@ export class SessionManager {
     session.assignmentGeneration = 0;
     session.awaitingRearm = false;
     session.lastSeq = -1;
+    session.transportConnected = false;
+    session.recoveryReservedUntil = null;
+    session.recoveryCredentialDigest = null;
+    session.recoveryAttemptCount = 0;
     session.held = { left: false, right: false, up: false, down: false, block: false, special3Held: false };
-    session.edges = {
-      punchPressed: false,
-      kickPressed: false,
-      grabPressed: false,
-      special1Pressed: false,
-      special2Pressed: false,
-      special3Pressed: false,
-      special4Pressed: false,
-      pausePressed: false,
-    };
+    session.edges = { ...EMPTY_EDGES };
     return true;
   }
 
@@ -121,15 +143,76 @@ export class SessionManager {
     }
   }
 
+  detachControllerConnection(connectionId: string): void {
+    const conn = this.connections.get(connectionId);
+    if (!conn?.remoteSessionId) return;
+    const session = this.sessions.get(conn.remoteSessionId);
+    if (session) session.transportConnected = false;
+    conn.remoteSessionId = null;
+    conn.role = 'none';
+  }
+
   removeConnection(connectionId: string): void {
     const conn = this.connections.get(connectionId);
-    if (conn?.remoteSessionId) {
-      this.removeSession(conn.remoteSessionId);
+    if (conn?.role === 'controller' && conn.remoteSessionId) {
+      this.detachControllerConnection(connectionId);
     }
     if (this.hostConnectionId === connectionId) {
       this.hostConnectionId = null;
     }
     this.connections.delete(connectionId);
+  }
+
+  beginTransportLoss(remoteSessionId: string, now: number, reserveMs: number): void {
+    const session = this.sessions.get(remoteSessionId);
+    if (!session) return;
+    session.transportConnected = false;
+    if (session.recoveryReservedUntil === null) {
+      session.recoveryReservedUntil = now + reserveMs;
+    }
+    session.inputSuspended = true;
+    session.awaitingRearm = true;
+  }
+
+  noteRecoveryAttempt(remoteSessionId: string): void {
+    const session = this.sessions.get(remoteSessionId);
+    if (session) session.recoveryAttemptCount += 1;
+  }
+
+  rotateRecoveryCredential(remoteSessionId: string): string | null {
+    const session = this.sessions.get(remoteSessionId);
+    if (!session) return null;
+    const token = issueRecoveryCredential();
+    session.recoveryCredentialDigest = digestRecoveryCredential(token);
+    return token;
+  }
+
+  clearRecoveryCredential(remoteSessionId: string): void {
+    const session = this.sessions.get(remoteSessionId);
+    if (!session) return;
+    session.recoveryCredentialDigest = null;
+  }
+
+  listExpiredRecoveries(now: number): string[] {
+    const out: string[] = [];
+    for (const session of this.sessions.values()) {
+      if (
+        !session.transportConnected &&
+        session.authorized &&
+        session.recoveryReservedUntil !== null &&
+        session.recoveryReservedUntil <= now
+      ) {
+        out.push(session.remoteSessionId);
+      }
+    }
+    return out;
+  }
+
+  findControllerConnectionId(remoteSessionId: string): string | null {
+    for (const [id, conn] of this.connections) {
+      if (conn.role === 'controller' && conn.remoteSessionId === remoteSessionId) return id;
+    }
+    return null;
   }
 
   getSession(remoteSessionId: string): InputRelayState | undefined {

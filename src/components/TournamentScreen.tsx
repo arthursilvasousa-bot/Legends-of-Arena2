@@ -1,4 +1,6 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { navFocusClass, useNavigationSurface } from '../game/navigation';
+import type { NavDirection } from '../game/navigation';
 import { ArrowLeft, Cpu, Play, Shuffle, Swords, Trophy, User } from 'lucide-react';
 import { CHARACTERS, CHARACTER_LIST } from '../game/roster';
 import { formatFighterDisplayName } from '../game/selectHelpers';
@@ -22,6 +24,7 @@ interface TournamentScreenProps {
   onSimulateMatch: (match: TournamentMatch) => void;
   onResetBracket: () => void;
   onBackToMenu: () => void;
+  onMenuHome: () => void;
   onUiSound: (kind: 'select' | 'confirm' | 'back') => void;
 }
 
@@ -32,8 +35,10 @@ export function TournamentScreen({
   onSimulateMatch,
   onResetBracket,
   onBackToMenu,
+  onMenuHome,
   onUiSound,
 }: TournamentScreenProps) {
+  const [focusIndex, setFocusIndex] = useState(0);
   const [size, setSize] = useState<TournamentSize>(4);
   const [difficulty, setDifficulty] = useState<Difficulty>('normal');
   const [participants, setParticipants] = useState<TournamentParticipant[]>(() =>
@@ -87,6 +92,35 @@ export function TournamentScreen({
 
   const nextMatch = bracket ? getNextPendingMatch(bracket) : null;
 
+  const focusableCount = useMemo(() => (bracket ? 4 : 6), [bracket]);
+
+  useNavigationSurface(
+    'tournament',
+    {
+      authority: 'p1',
+      onNavigate: (dir: NavDirection) => {
+        onUiSound('select');
+        if (dir === 'up') setFocusIndex((i) => Math.max(0, i - 1));
+        else if (dir === 'down') setFocusIndex((i) => Math.min(focusableCount - 1, i + 1));
+      },
+      onSelect: () => {
+        onUiSound('confirm');
+        if (!bracket) {
+          if (focusIndex === 3) handleLaunchTournament();
+          else if (focusIndex === 4) onBackToMenu();
+        } else {
+          if (focusIndex === 0 && nextMatch) onPlayMatch(nextMatch);
+          else if (focusIndex === 1 && nextMatch) onSimulateMatch(nextMatch);
+          else if (focusIndex === 2) onResetBracket();
+          else onBackToMenu();
+        }
+      },
+      onOpenMenu: () => onMenuHome(),
+      onBack: () => onBackToMenu(),
+    },
+    [bracket, focusIndex, focusableCount, nextMatch, onMenuHome, onBackToMenu]
+  );
+
   return (
     <div className="relative w-full h-full bg-[#09070d] text-[#f5efe6] flex flex-col justify-between overflow-y-auto">
       {/* Subtle dark fantasy radial background */}
@@ -107,7 +141,10 @@ export function TournamentScreen({
             onUiSound('back');
             onBackToMenu();
           }}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1a1329] border border-[#4c3870] hover:border-amber-400 text-xs font-bold uppercase tracking-wider cursor-pointer"
+          className={navFocusClass(
+            focusIndex === (bracket ? 3 : 4),
+            'flex items-center gap-1.5 px-3 py-1.5 bg-[#1a1329] border border-[#4c3870] hover:border-amber-400 text-xs font-bold uppercase tracking-wider cursor-pointer'
+          )}
         >
           <ArrowLeft className="w-4 h-4" />
           Voltar ao Menu

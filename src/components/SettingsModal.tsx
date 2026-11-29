@@ -1,11 +1,42 @@
 import { useEffect, useState } from 'react';
 import { Monitor, Sparkles, Volume2, VolumeX } from 'lucide-react';
 import { GameSettings, GraphicsQuality } from '../game/settings';
+import { NAV_LOGICAL_FOCUS_RING, navFocusClass, useNavigationSurface } from '../game/navigation';
+import type { NavDirection } from '../game/navigation';
+import { MobileControlSettings } from './MobileControlSettings';
+
+type SettingsFocusId =
+  | 'close'
+  | 'master'
+  | 'music'
+  | 'sfx'
+  | 'musicToggle'
+  | 'sfxToggle'
+  | 'fullscreen'
+  | 'quality'
+  | 'particles'
+  | 'visualFx'
+  | 'footer';
+
+const SETTINGS_ORDER: SettingsFocusId[] = [
+  'close',
+  'master',
+  'music',
+  'sfx',
+  'musicToggle',
+  'sfxToggle',
+  'fullscreen',
+  'quality',
+  'particles',
+  'visualFx',
+  'footer',
+];
 
 interface SettingsModalProps {
   settings: GameSettings;
   onChange: (next: GameSettings) => void;
   onClose: () => void;
+  onMenuHome?: () => void;
   onPreviewSound: (kind: 'select' | 'confirm' | 'back') => void;
 }
 
@@ -13,8 +44,10 @@ export function SettingsModal({
   settings,
   onChange,
   onClose,
+  onMenuHome,
   onPreviewSound,
 }: SettingsModalProps) {
+  const [focusId, setFocusId] = useState<SettingsFocusId>('master');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
   );
@@ -46,6 +79,63 @@ export function SettingsModal({
     onChange({ ...settings, ...patch });
   };
 
+  const bumpSlider = (key: 'masterVolume' | 'musicVolume' | 'sfxVolume', delta: number) => {
+    const cur = settings[key];
+    update({ [key]: Math.max(0, Math.min(100, cur + delta)) } as Partial<GameSettings>);
+    onPreviewSound('select');
+  };
+
+  const cycleQuality = (dir: NavDirection) => {
+    const order: GraphicsQuality[] = ['low', 'medium', 'high'];
+    const idx = order.indexOf(settings.graphicsQuality);
+    const next = order[(idx + (dir === 'left' ? -1 : 1) + order.length) % order.length]!;
+    update({ graphicsQuality: next });
+    onPreviewSound('select');
+  };
+
+  const activateFocus = (id: SettingsFocusId) => {
+    if (id === 'close' || id === 'footer') {
+      onPreviewSound('back');
+      onClose();
+    } else if (id === 'musicToggle') update({ musicEnabled: !settings.musicEnabled });
+    else if (id === 'sfxToggle') {
+      update({ sfxEnabled: !settings.sfxEnabled });
+      if (!settings.sfxEnabled) onPreviewSound('select');
+    } else if (id === 'fullscreen') void handleToggleFullscreen();
+    else if (id === 'particles') update({ particlesEnabled: !settings.particlesEnabled });
+    else if (id === 'visualFx') update({ visualEffectsEnabled: !settings.visualEffectsEnabled });
+    else if (id === 'quality') {
+      cycleQuality('right');
+    }
+  };
+
+  useNavigationSurface(
+    'settings_modal',
+    {
+      authority: 'p1',
+      onNavigate: (dir) => {
+        onPreviewSound('select');
+        const idx = SETTINGS_ORDER.indexOf(focusId);
+        if (focusId === 'master' || focusId === 'music' || focusId === 'sfx') {
+          if (dir === 'left') bumpSlider(focusId === 'master' ? 'masterVolume' : focusId === 'music' ? 'musicVolume' : 'sfxVolume', -5);
+          else if (dir === 'right') bumpSlider(focusId === 'master' ? 'masterVolume' : focusId === 'music' ? 'musicVolume' : 'sfxVolume', 5);
+        }
+        if (focusId === 'quality' && (dir === 'left' || dir === 'right')) {
+          cycleQuality(dir);
+          return;
+        }
+        if (dir === 'up' && idx > 0) setFocusId(SETTINGS_ORDER[idx - 1]!);
+        else if (dir === 'down' && idx < SETTINGS_ORDER.length - 1) setFocusId(SETTINGS_ORDER[idx + 1]!);
+      },
+      onSelect: () => activateFocus(focusId),
+      onOpenMenu: () => (onMenuHome ? onMenuHome() : onClose()),
+      onBack: () => onClose(),
+    },
+    [focusId, settings, onClose, onMenuHome, onPreviewSound]
+  );
+
+  const isFocused = (id: SettingsFocusId) => focusId === id;
+
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center p-3 sm:p-6 bg-[#070510]/78 animate-[fadeIn_180ms_ease-out]"
@@ -64,7 +154,10 @@ export function SettingsModal({
               onPreviewSound('back');
               onClose();
             }}
-            className="px-3 py-1 bg-[#1e1630] border border-[#4c3870] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-200 cursor-pointer"
+            className={navFocusClass(
+              isFocused('close'),
+              'px-3 py-1 bg-[#1e1630] border border-[#4c3870] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-200 cursor-pointer'
+            )}
           >
             ESC · Fechar
           </button>
@@ -78,7 +171,7 @@ export function SettingsModal({
               <span>Áudio</span>
             </div>
 
-            <label className="block space-y-1">
+            <label className={`block space-y-1 ${isFocused('master') ? NAV_LOGICAL_FOCUS_RING : ''}`}>
               <div className="flex justify-between text-xs font-bold text-slate-200">
                 <span>Volume Geral</span>
                 <span className="font-mono-num text-amber-300">{settings.masterVolume}%</span>
@@ -254,6 +347,11 @@ export function SettingsModal({
           </section>
         </div>
 
+        <section className="mt-6 border-t border-[#32244c] pt-4">
+          <h3 className="font-arcade text-xs uppercase text-violet-300 mb-2 tracking-wider">Controles</h3>
+          <MobileControlSettings mode="versus" router={null} allowAssignment compact />
+        </section>
+
         {/* NAVEGAÇÃO */}
         <div className="mt-5 pt-4 border-t border-[#32244c] flex justify-center">
           <button
@@ -262,7 +360,10 @@ export function SettingsModal({
               onPreviewSound('back');
               onClose();
             }}
-            className="px-8 py-2.5 bg-amber-500 hover:bg-amber-400 active:translate-y-0.5 text-[#09070d] font-arcade text-sm font-bold uppercase tracking-wider border-2 border-[#09070d] shadow-[0_3px_0_#09070d] cursor-pointer"
+            className={navFocusClass(
+              isFocused('footer'),
+              'px-8 py-2.5 bg-amber-500 hover:bg-amber-400 active:translate-y-0.5 text-[#09070d] font-arcade text-sm font-bold uppercase tracking-wider border-2 border-[#09070d] shadow-[0_3px_0_#09070d] cursor-pointer'
+            )}
           >
             VOLTAR AO MENU
           </button>
