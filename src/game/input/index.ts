@@ -26,6 +26,8 @@ export {
   getInstalledInputRuntime,
   installInputRuntime,
   type InputRuntimeDeps,
+  type InputRuntimePublication,
+  type InputRuntimeSubscriber,
 } from './runtime';
 
 export { useInputRuntimeLifecycle } from './react';
@@ -91,3 +93,21 @@ export {
 } from './logicalInput';
 
 export { ComboResolver, type ComboResolverOutput } from './comboResolver';
+
+export {
+  CombatInputRouter,
+  logicalFrameToInputState,
+  type PlayerSlot,
+  type CombatInputSource,
+  type SlotAssignment,
+  type CombatInputRouterPublicView,
+  type SlotRecoveryPending,
+} from './combatInputRouter';
+
+export {
+  buildKeyboardP1Input,
+  buildKeyboardP2Input,
+  applyKeyboardKeyDown,
+  type TouchHeldState,
+  type KeyboardQueues,
+} from './keyboardCombatInput';

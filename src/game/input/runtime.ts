@@ -5,7 +5,7 @@ import {
 } from './gamepadSource';
 import type { Scheduler } from './scheduling';
 import { createDefaultScheduler } from './scheduling';
-import type { InputRuntimeView, PollingMode } from './types';
+import type { DeviceSessionId, DeviceSnapshot, GamepadApiStatus, InputRuntimeView, PollingMode } from './types';
 
 export const IDLE_POLL_INTERVAL_MS = 250;
 
@@ -27,6 +27,32 @@ export type InputRuntimeWindowHooks = {
 
 type GamepadEvent = Event & { gamepad?: Gamepad | null };
 
+export type InputRuntimePublication =
+  | {
+      readonly kind: 'snapshot';
+      readonly sessionId: DeviceSessionId;
+      readonly snapshot: DeviceSnapshot;
+      readonly timestampMs: number;
+    }
+  | {
+      readonly kind: 'sessionDisconnected';
+      readonly sessionId: DeviceSessionId;
+      readonly timestampMs: number;
+    }
+  | {
+      readonly kind: 'snapshotCleared';
+      readonly sessionId: DeviceSessionId;
+      readonly timestampMs: number;
+    }
+  | {
+      readonly kind: 'apiStatus';
+      readonly apiStatus: GamepadApiStatus;
+      readonly snapshotEpoch: number;
+      readonly timestampMs: number;
+    };
+
+export type InputRuntimeSubscriber = (publication: InputRuntimePublication) => void;
+
 export class InputRuntime {
   private readonly gamepadSource: GamepadSource;
   private readonly scheduler: Scheduler;
@@ -40,6 +66,7 @@ export class InputRuntime {
   private destroyed = false;
   private hooks: InputRuntimeWindowHooks | null = null;
   private readonly boundHandlers: Array<{ type: string; fn: EventListener; target: 'window' | 'document' }> = [];
+  private readonly subscribers = new Set<InputRuntimeSubscriber>();
 
   constructor(deps: InputRuntimeDeps = {}) {
     this.gamepadSource = deps.gamepadSource ?? createBrowserGamepadSource();
@@ -100,9 +127,72 @@ export class InputRuntime {
     };
   }
 
+  subscribe(listener: InputRuntimeSubscriber): () => void {
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  private captureSessionGenerations(): Map<DeviceSessionId, number> {
+    const map = new Map<DeviceSessionId, number>();
+    for (const session of this.registry.getView().sessions) {
+      map.set(session.sessionId, session.latestSnapshotGeneration);
+    }
+    return map;
+  }
+
+  private emitPublication(publication: InputRuntimePublication): void {
+    for (const listener of this.subscribers) {
+      listener(publication);
+    }
+  }
+
+  private publishReconcileDelta(prev: Map<DeviceSessionId, number>, timestampMs: number): void {
+    const view = this.registry.getView();
+    const epoch = this.registry.getSnapshotEpoch();
+
+    if (view.apiStatus !== 'available') {
+      this.emitPublication({
+        kind: 'apiStatus',
+        apiStatus: view.apiStatus,
+        snapshotEpoch: epoch,
+        timestampMs,
+      });
+      return;
+    }
+
+    const currentIds = new Set<DeviceSessionId>();
+    for (const session of view.sessions) {
+      currentIds.add(session.sessionId);
+      const prevGen = prev.get(session.sessionId) ?? 0;
+      if (session.latestSnapshot && session.latestSnapshotGeneration > prevGen) {
+        this.emitPublication({
+          kind: 'snapshot',
+          sessionId: session.sessionId,
+          snapshot: session.latestSnapshot,
+          timestampMs,
+        });
+      } else if (!session.latestSnapshot && prevGen > 0) {
+        this.emitPublication({
+          kind: 'snapshotCleared',
+          sessionId: session.sessionId,
+          timestampMs,
+        });
+      }
+    }
+
+    for (const sessionId of prev.keys()) {
+      if (!currentIds.has(sessionId)) {
+        this.emitPublication({ kind: 'sessionDisconnected', sessionId, timestampMs });
+      }
+    }
+  }
+
   /** For tests — immediate reconcile without scheduling. */
   pollImmediate(): void {
     if (!this.running || this.destroyed || !this.registry.isAlive()) return;
+    const before = this.captureSessionGenerations();
     const result = this.gamepadSource.query();
     const ts = this.clock();
     if (!result.ok && !this.gamepadSource.apiPresent) {
@@ -112,11 +202,13 @@ export class InputRuntime {
       );
       this.connectedCount = 0;
       this.applyPollingMode();
+      this.publishReconcileDelta(before, ts);
       return;
     }
     const reconcile = this.registry.reconcile(result, ts);
     this.connectedCount = reconcile.connectedCount;
     this.applyPollingMode();
+    this.publishReconcileDelta(before, ts);
   }
 
   private registerDomListeners(hooks: InputRuntimeWindowHooks): void {
