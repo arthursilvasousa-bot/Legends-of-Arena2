@@ -18,6 +18,8 @@ import { renderParticles, renderProjectilesAndHazards } from '../game/pixelEffec
 import { renderFighter } from '../game/pixelSprites';
 import { CHARACTERS, CHARACTER_LIST, GROUND_Y, STAGE_HEIGHT, STAGE_WIDTH } from '../game/roster';
 import { formatFighterDisplayName, moveGridCursor } from '../game/selectHelpers';
+import { gridExitFocus, layoutGridIndex, navFocusClass, useNavigationSurface } from '../game/navigation';
+import type { NavDirection } from '../game/navigation';
 import { ArenaId, CharacterId, Difficulty, GameMode, SpecialSlot } from '../game/types';
 import { PixelPortrait } from './PixelPortrait';
 
@@ -34,6 +36,7 @@ interface CharacterSelectProps {
   onToggleMute: () => void;
   onBack: () => void;
   onContinue: () => void;
+  onMenuHome: () => void;
   onPreviewSound: (kind: 'select' | 'special' | 'victory') => void;
 }
 
@@ -50,9 +53,12 @@ export function CharacterSelect({
   onToggleMute,
   onBack,
   onContinue,
+  onMenuHome,
   onPreviewSound,
 }: CharacterSelectProps) {
   const [activeSlot, setActiveSlot] = useState<1 | 2>(1);
+  type ChromeFocus = 'grid' | 'back' | 'mute' | 'difficulty' | 'continue';
+  const [chromeFocus, setChromeFocus] = useState<ChromeFocus>('grid');
   const [activeDemoLabel, setActiveDemoLabel] = useState<string>('');
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const confirmedRef = useRef(false);
@@ -123,6 +129,113 @@ export function CharacterSelect({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeSlot, p1Char, p2Char, onSelectP1, onSelectP2, onPreviewSound]);
+
+  const tryContinue = () => {
+    if (!confirmedRef.current) {
+      confirmedRef.current = true;
+      onContinueRef.current();
+    }
+  };
+
+  const activateChromeFocus = (focus: ChromeFocus, slot: 1 | 2) => {
+    if (slot !== 1) return;
+    onPreviewSound('select');
+    if (focus === 'back') onBack();
+    else if (focus === 'mute') onToggleMute();
+    else if (focus === 'difficulty' && mode === 'arcade' && onDifficultyChange) {
+      const order: Difficulty[] = ['easy', 'normal', 'hard'];
+      const idx = order.indexOf(difficulty);
+      onDifficultyChange(order[(idx + 1) % order.length]!);
+    } else if (focus === 'continue') tryContinue();
+  };
+
+  useNavigationSurface(
+    'character_select',
+    {
+      authority: 'per_slot',
+      onNavigate: (dir: NavDirection, slot) => {
+        const activeCols = typeof window !== 'undefined' && window.innerWidth < 640 ? 2 : 6;
+        if (slot === 1 && chromeFocus !== 'grid') {
+          onPreviewSound('select');
+          if (chromeFocus === 'back') {
+            if (dir === 'right') setChromeFocus(mode === 'arcade' && onDifficultyChange ? 'difficulty' : 'mute');
+            else if (dir === 'down') setChromeFocus('grid');
+            return;
+          }
+          if (chromeFocus === 'mute') {
+            if (dir === 'left') setChromeFocus('back');
+            else if (dir === 'down') setChromeFocus('grid');
+            return;
+          }
+          if (chromeFocus === 'difficulty') {
+            if (dir === 'left') setChromeFocus('back');
+            else if (dir === 'right') setChromeFocus('mute');
+            else if (dir === 'down') setChromeFocus('grid');
+            return;
+          }
+          if (chromeFocus === 'continue' && dir === 'up') setChromeFocus('grid');
+          return;
+        }
+
+        onPreviewSound('select');
+        const currentId = slot === 1 ? p1Char : p2Char;
+        if (slot === 1 && chromeFocus === 'grid') {
+          const idx = CHARACTER_LIST.findIndex((c) => c.id === currentId);
+          const layout = layoutGridIndex(Math.max(0, idx), activeCols, CHARACTER_LIST.length);
+          const exit = gridExitFocus(layout, dir, {
+            left: 'back',
+            down: 'continue',
+            up: mode === 'arcade' && onDifficultyChange ? 'difficulty' : undefined,
+            right: 'mute',
+          });
+          if (exit) {
+            setChromeFocus(exit as ChromeFocus);
+            return;
+          }
+        }
+        const nextId = moveGridCursor(currentId, dir, CHARACTER_LIST, activeCols);
+        if (slot === 1) onSelectP1(nextId);
+        else onSelectP2(nextId);
+      },
+      onSelect: (slot) => {
+        if (chromeFocus !== 'grid') {
+          if (slot === 1) activateChromeFocus(chromeFocus, slot);
+          return;
+        }
+        if (slot === 1) setChromeFocus('continue');
+      },
+      onConfirm: (slot) => {
+        if (chromeFocus !== 'grid') {
+          if (slot === 1) activateChromeFocus(chromeFocus, slot);
+          return;
+        }
+        if (slot === 1) setChromeFocus('continue');
+      },
+      onBack: (slot) => {
+        if (slot === 1) {
+          if (chromeFocus === 'grid') onBack();
+          else setChromeFocus('grid');
+        }
+      },
+      onOpenMenu: (slot) => {
+        if (slot === 1) onMenuHome();
+      },
+    },
+    [
+      chromeFocus,
+      p1Char,
+      p2Char,
+      mode,
+      difficulty,
+      onSelectP1,
+      onSelectP2,
+      onPreviewSound,
+      onBack,
+      onMenuHome,
+      onToggleMute,
+      onDifficultyChange,
+    ]
+  );
 
   useEffect(() => {
     ninjaSpriteCache.ensureLoaded();
@@ -550,7 +663,10 @@ export function CharacterSelect({
           <button
             type="button"
             onClick={onBack}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-100 cursor-pointer shrink-0 transition-colors"
+            className={navFocusClass(
+              chromeFocus === 'back',
+              'flex items-center gap-1.5 px-3 py-1.5 bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-100 cursor-pointer shrink-0 transition-colors'
+            )}
           >
             <ArrowLeft className="w-4 h-4" />
             Voltar
@@ -572,11 +688,14 @@ export function CharacterSelect({
                       onPreviewSound('select');
                       onDifficultyChange(d);
                     }}
-                    className={`px-2 py-1 text-[10px] sm:text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors ${
-                      difficulty === d
-                        ? 'bg-amber-500 text-[#09070d]'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
+                    className={navFocusClass(
+                      chromeFocus === 'difficulty' && difficulty === d,
+                      `px-2 py-1 text-[10px] sm:text-xs font-bold uppercase tracking-wider cursor-pointer transition-colors ${
+                        difficulty === d
+                          ? 'bg-amber-500 text-[#09070d]'
+                          : 'text-slate-300 hover:text-white'
+                      }`
+                    )}
                   >
                     {d === 'easy' ? 'Fácil' : d === 'normal' ? 'Normal' : 'Difícil'}
                   </button>
@@ -593,7 +712,10 @@ export function CharacterSelect({
               type="button"
               onClick={onToggleMute}
               aria-label={muted ? 'Ativar áudio' : 'Silenciar áudio'}
-              className="w-9 h-9 flex items-center justify-center bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-slate-100 cursor-pointer shrink-0 transition-colors"
+              className={navFocusClass(
+                chromeFocus === 'mute',
+                'w-9 h-9 flex items-center justify-center bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-slate-100 cursor-pointer shrink-0 transition-colors'
+              )}
             >
               {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
@@ -868,7 +990,10 @@ export function CharacterSelect({
               type="button"
               data-stage-next="true"
               onClick={onContinue}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2 bg-gradient-to-b from-amber-400 via-amber-500 to-amber-700 hover:from-amber-300 hover:to-amber-600 active:translate-y-0.5 border-2 border-[#fef3c7] text-[#09070d] font-arcade text-xs sm:text-sm font-bold uppercase tracking-wider shadow-[0_0_16px_rgba(245,158,11,0.55)] cursor-pointer transition-all"
+              className={navFocusClass(
+                chromeFocus === 'continue',
+                'w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2 bg-gradient-to-b from-amber-400 via-amber-500 to-amber-700 hover:from-amber-300 hover:to-amber-600 active:translate-y-0.5 border-2 border-[#fef3c7] text-[#09070d] font-arcade text-xs sm:text-sm font-bold uppercase tracking-wider shadow-[0_0_16px_rgba(245,158,11,0.55)] cursor-pointer transition-all'
+              )}
             >
               ESCOLHER CENÁRIO
               <ArrowRight className="w-4 h-4" />

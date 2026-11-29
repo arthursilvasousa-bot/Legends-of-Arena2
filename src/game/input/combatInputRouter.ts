@@ -18,13 +18,15 @@ import {
   type KeyboardQueues,
   type TouchHeldState,
 } from './keyboardCombatInput';
+import type { MobileInputBridge } from './mobile/mobileInputBridge';
 
 export type PlayerSlot = 1 | 2;
-export type CombatInputSource = 'keyboard' | 'gamepad';
+export type CombatInputSource = 'keyboard' | 'gamepad' | 'mobile';
 
 export interface SlotAssignment {
   source: CombatInputSource;
   sessionId: DeviceSessionId | null;
+  mobileSessionId: string | null;
   profile: ControllerProfile | null;
 }
 
@@ -41,11 +43,23 @@ export interface SlotRecoveryPending {
   message: string;
 }
 
+export interface ResumeBlockedReason {
+  slot?: PlayerSlot;
+  code:
+    | 'slot_recovery'
+    | 'mobile_rearm'
+    | 'mobile_suspended'
+    | 'mobile_host_live'
+    | 'none';
+  detail?: string;
+}
+
 export interface CombatInputRouterPublicView {
   p1: SlotAssignment;
   p2: SlotAssignment;
   recoveryPending: readonly SlotRecoveryPending[];
   canResume: boolean;
+  resumeBlocked: ResumeBlockedReason;
   /** Sessions available for assignment (connected, with valid snapshot). */
   availableSessions: readonly {
     sessionId: DeviceSessionId;
@@ -87,8 +101,9 @@ function sessionLabel(record: DeviceSessionRecord, index: number): string {
 export class CombatInputRouter {
   private mode: GameMode;
   private readonly adapter: LogicalInputAdapter;
-  private p1: SlotAssignment = { source: 'keyboard', sessionId: null, profile: null };
-  private p2: SlotAssignment = { source: 'keyboard', sessionId: null, profile: null };
+  private p1: SlotAssignment = { source: 'keyboard', sessionId: null, mobileSessionId: null, profile: null };
+  private p2: SlotAssignment = { source: 'keyboard', sessionId: null, mobileSessionId: null, profile: null };
+  private mobileBridge: MobileInputBridge | null = null;
   private pending: PendingGamepadAssignment | null = null;
   private readonly slotRecovery = new Map<PlayerSlot, SlotRecoveryPending>();
   private pauseRequested = false;
@@ -99,10 +114,15 @@ export class CombatInputRouter {
   private readonly processedPublicationKeys = new Set<string>();
   private inputSuspended = false;
   private assignmentAllowed = false;
+  private lastResumeAttempt: { at: number; ok: boolean; blocked: ResumeBlockedReason } | null = null;
 
   constructor(options: CombatInputRouterOptions) {
     this.mode = options.mode;
     this.adapter = options.adapter ?? new LogicalInputAdapter();
+  }
+
+  attachMobileBridge(bridge: MobileInputBridge | null): void {
+    this.mobileBridge = bridge;
   }
 
   setMode(mode: GameMode): void {
@@ -146,13 +166,57 @@ export class CombatInputRouter {
         i += 1;
       }
     }
+    const blocked = this.getResumeBlockedReason();
     return {
       p1: { ...this.p1 },
       p2: { ...this.p2 },
       recoveryPending: [...this.slotRecovery.values()],
-      canResume: this.canResume(),
+      canResume: blocked.code === 'none',
+      resumeBlocked: blocked,
       availableSessions: available,
     };
+  }
+
+  isCombatActive(): boolean {
+    return this.combatActive;
+  }
+
+  getResumeBlockedReason(): ResumeBlockedReason {
+    if (this.slotRecovery.has(1)) {
+      return { slot: 1, code: 'slot_recovery', detail: this.slotRecovery.get(1)?.message };
+    }
+    if (this.mode !== 'arcade' && this.slotRecovery.has(2)) {
+      return { slot: 2, code: 'slot_recovery', detail: this.slotRecovery.get(2)?.message };
+    }
+    for (const slot of [1, 2] as const) {
+      if (this.mode === 'arcade' && slot === 2) continue;
+      const assignment = slot === 1 ? this.p1 : this.p2;
+      if (assignment.source !== 'mobile' || !assignment.mobileSessionId || !this.mobileBridge) continue;
+      const inspect = this.mobileBridge.inspectSlot(slot);
+      if (!inspect) continue;
+      if (this.assignmentAllowed) {
+        if (!inspect.hostLive) {
+          return { slot, code: 'mobile_host_live', detail: 'hostLive=false' };
+        }
+        if (inspect.requiresRearm) {
+          return { slot, code: 'mobile_rearm', detail: 'requires neutral frame on phone' };
+        }
+        if (inspect.suspended) {
+          return { slot, code: 'mobile_suspended', detail: 'mobile input suspended' };
+        }
+        continue;
+      }
+      // MOB-BUG-015: watchdog suspend does not block canResume until pause opens.
+      // MOB-BUG-017: rearm after recovery (not watchdog-suspended) blocks resume until neutral frame.
+      if (this.combatActive && inspect.requiresRearm && !inspect.suspended) {
+        return { slot, code: 'mobile_rearm', detail: 'requires neutral frame on phone' };
+      }
+    }
+    return { code: 'none' };
+  }
+
+  getLastResumeAttempt(): typeof this.lastResumeAttempt {
+    return this.lastResumeAttempt;
   }
 
   getRecoveryStatus(): SlotRecoveryPending[] {
@@ -160,20 +224,29 @@ export class CombatInputRouter {
   }
 
   canResume(): boolean {
-    if (this.slotRecovery.has(1)) return false;
-    if (this.mode !== 'arcade' && this.slotRecovery.has(2)) return false;
-    return true;
+    return this.getResumeBlockedReason().code === 'none';
   }
 
   requestResume(): boolean {
-    if (!this.canResume()) return false;
+    const blocked = this.getResumeBlockedReason();
+    if (blocked.code !== 'none') {
+      this.lastResumeAttempt = { at: Date.now(), ok: false, blocked };
+      return false;
+    }
     for (const assignment of [this.p1, this.p2]) {
       if (assignment.sessionId) {
         this.adapter.resetSession(assignment.sessionId, 'resume');
       }
     }
     this.pauseRequested = false;
+    this.lastResumeAttempt = { at: Date.now(), ok: true, blocked: { code: 'none' } };
     return true;
+  }
+
+  noteMobileTransportResumed(slot: PlayerSlot, mobileSessionId: string): void {
+    const assignment = slot === 1 ? this.p1 : this.p2;
+    if (assignment.source !== 'mobile' || assignment.mobileSessionId !== mobileSessionId) return;
+    this.slotRecovery.delete(slot);
   }
 
   setInputSuspended(suspended: boolean): void {
@@ -207,7 +280,10 @@ export class CombatInputRouter {
       this.adapter.resetSession(prev.sessionId, 'assign_keyboard');
       this.sessionLogicalOptions.delete(prev.sessionId);
     }
-    const next: SlotAssignment = { source: 'keyboard', sessionId: null, profile: null };
+    if (prev.source === 'mobile') {
+      this.mobileBridge?.clearSlot(slot, 'revoked');
+    }
+    const next: SlotAssignment = { source: 'keyboard', sessionId: null, mobileSessionId: null, profile: null };
     if (slot === 1) this.p1 = next;
     else this.p2 = next;
     this.slotRecovery.delete(slot);
@@ -259,7 +335,7 @@ export class CombatInputRouter {
     }
     this.sessionLogicalOptions.set(sessionId, logicalOptions);
     this.adapter.configureSession(sessionId, profile, logicalOptions);
-    const assignment: SlotAssignment = { source: 'gamepad', sessionId, profile };
+    const assignment: SlotAssignment = { source: 'gamepad', sessionId, mobileSessionId: null, profile };
     if (slot === 1) this.p1 = assignment;
     else this.p2 = assignment;
     this.overriddenProfiles.set(sessionId, profile);
@@ -288,12 +364,55 @@ export class CombatInputRouter {
     }
     this.sessionLogicalOptions.set(sessionId, logicalOptions);
     this.adapter.configureSession(sessionId, profile, logicalOptions);
-    const assignment: SlotAssignment = { source: 'gamepad', sessionId, profile };
+    const assignment: SlotAssignment = { source: 'gamepad', sessionId, mobileSessionId: null, profile };
     if (slot === 1) this.p1 = assignment;
     else this.p2 = assignment;
     this.pending = null;
     this.slotRecovery.delete(slot);
     return true;
+  }
+
+  applyMobileAssignment(slot: PlayerSlot, mobileSessionId: string, assignmentGeneration: number): boolean {
+    if (this.combatActive && !this.assignmentAllowed) {
+      const current = slot === 1 ? this.p1 : this.p2;
+      if (current.source === 'mobile' && current.mobileSessionId !== mobileSessionId) return false;
+    }
+    if (slot === 2 && this.mode === 'arcade') return false;
+    const otherSlot: PlayerSlot = slot === 1 ? 2 : 1;
+    const other = otherSlot === 1 ? this.p1 : this.p2;
+    if (other.mobileSessionId === mobileSessionId) return false;
+    const prev = slot === 1 ? this.p1 : this.p2;
+    if (prev.source === 'mobile' && prev.mobileSessionId && prev.mobileSessionId !== mobileSessionId) {
+      this.mobileBridge?.clearSlot(slot, 'revoked');
+    }
+    if (prev.sessionId) {
+      this.adapter.resetSession(prev.sessionId, 'reassign');
+      this.sessionLogicalOptions.delete(prev.sessionId);
+    }
+    const assignment: SlotAssignment = {
+      source: 'mobile',
+      sessionId: null,
+      mobileSessionId,
+      profile: null,
+    };
+    if (slot === 1) this.p1 = assignment;
+    else this.p2 = assignment;
+    this.mobileBridge?.registerAssignment(slot, mobileSessionId, assignmentGeneration);
+    if (prev.mobileSessionId === mobileSessionId) {
+      this.slotRecovery.delete(slot);
+    }
+    this.pending = null;
+    return true;
+  }
+
+  releaseMobileSlot(slot: PlayerSlot): void {
+    const prev = slot === 1 ? this.p1 : this.p2;
+    if (prev.source !== 'mobile') return;
+    const next: SlotAssignment = { source: 'keyboard', sessionId: null, mobileSessionId: null, profile: null };
+    if (slot === 1) this.p1 = next;
+    else this.p2 = next;
+    this.mobileBridge?.clearSlot(slot, 'revoked');
+    this.slotRecovery.delete(slot);
   }
 
   cancelPendingAssignment(): void {
@@ -312,13 +431,18 @@ export class CombatInputRouter {
     return (slot === 1 ? this.p1 : this.p2).source === 'gamepad';
   }
 
+  usesMobile(slot: PlayerSlot): boolean {
+    return (slot === 1 ? this.p1 : this.p2).source === 'mobile';
+  }
+
   p1TouchCombatEnabled(): boolean {
-    return !this.usesGamepad(1);
+    return !this.usesGamepad(1) && !this.usesMobile(1);
   }
 
   onMatchBegin(): void {
     this.combatActive = true;
     this.adapter.resetAll('match_begin');
+    this.mobileBridge?.onMatchBegin();
     this.pauseRequested = false;
     this.slotRecovery.clear();
     this.processedPublicationKeys.clear();
@@ -326,10 +450,12 @@ export class CombatInputRouter {
 
   onMatchEnd(): void {
     this.combatActive = false;
+    this.mobileBridge?.onMatchEnd();
     this.clearLogicalCombatState('match_end');
   }
 
   onPause(): void {
+    this.mobileBridge?.onPause();
     this.clearLogicalCombatState('pause');
   }
 
@@ -342,8 +468,8 @@ export class CombatInputRouter {
     this.detachFromRuntime();
     this.combatActive = false;
     this.clearLogicalCombatState('dispose');
-    this.p1 = { source: 'keyboard', sessionId: null, profile: null };
-    this.p2 = { source: 'keyboard', sessionId: null, profile: null };
+    this.p1 = { source: 'keyboard', sessionId: null, mobileSessionId: null, profile: null };
+    this.p2 = { source: 'keyboard', sessionId: null, mobileSessionId: null, profile: null };
     this.pending = null;
     this.slotRecovery.clear();
   }
@@ -358,6 +484,10 @@ export class CombatInputRouter {
     const v = this.pauseRequested;
     this.pauseRequested = false;
     return v;
+  }
+
+  isPauseRequested(): boolean {
+    return this.pauseRequested;
   }
 
   ingestRuntimePublication(publication: InputRuntimePublication): void {
@@ -404,10 +534,26 @@ export class CombatInputRouter {
     return null;
   }
 
+  handleMobileBridgeEvent(event: { slot: PlayerSlot; reason: string }): void {
+    const assignment = event.slot === 1 ? this.p1 : this.p2;
+    if (assignment.source !== 'mobile' || !assignment.mobileSessionId) return;
+    if (event.reason === 'host_lost' || event.reason === 'revoked') {
+      if (this.combatActive) {
+        this.markSlotRecovery(event.slot, assignment.mobileSessionId, 'mobile');
+        this.pauseRequested = true;
+      }
+      return;
+    }
+    if (event.reason === 'transport_lost') {
+      this.markSlotRecovery(event.slot, assignment.mobileSessionId, 'mobile');
+      if (this.combatActive) this.pauseRequested = true;
+    }
+  }
+
   private humanSlotRequiresRecovery(slot: PlayerSlot): boolean {
     if (slot === 2 && this.mode === 'arcade') return false;
     const assignment = slot === 1 ? this.p1 : this.p2;
-    return assignment.source === 'gamepad';
+    return assignment.source === 'gamepad' || assignment.source === 'mobile';
   }
 
   private handleSessionDisconnected(sessionId: DeviceSessionId): void {
@@ -441,11 +587,14 @@ export class CombatInputRouter {
     }
   }
 
-  private markSlotRecovery(slot: PlayerSlot, sessionId: DeviceSessionId): void {
+  private markSlotRecovery(slot: PlayerSlot, sessionId: DeviceSessionId, kind: 'gamepad' | 'mobile' = 'gamepad'): void {
     this.slotRecovery.set(slot, {
       slot,
       sessionId,
-      message: `Jogador ${slot} perdeu o controle (gamepad indisponível).`,
+      message:
+        kind === 'mobile'
+          ? `Jogador ${slot} — controle mobile indisponível (reconecte o celular e toque Continuar após rearmar).`
+          : `Jogador ${slot} perdeu o controle (gamepad indisponível).`,
     });
   }
 
@@ -500,6 +649,13 @@ export class CombatInputRouter {
     if (assignment.source === 'gamepad' && assignment.sessionId) {
       const logical = this.adapter.getOrCreateSession(assignment.sessionId);
       return logicalFrameToInputState(logical.consumeEdges());
+    }
+
+    if (assignment.source === 'mobile' && assignment.mobileSessionId && this.mobileBridge) {
+      if (this.mobileBridge.consumePauseRequest()) {
+        this.pauseRequested = true;
+      }
+      return this.mobileBridge.consumePlayerInput(slot);
     }
 
     const queue = slot === 1 ? { ...queues.p1 } : { ...queues.p2 };

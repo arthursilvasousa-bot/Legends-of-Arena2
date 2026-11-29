@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, MapPin, Shuffle, Swords, Volume2, VolumeX } from 'lucide-react';
 import { createMatchState, stepMatch, createEmptyInput } from '../game/combatEngine';
 import { adaoSpriteCache } from '../game/adaoSpritesLoader';
@@ -18,6 +18,8 @@ import { formatFighterDisplayName, moveArenaCursor, pickRandomArenaId } from '..
 import { teslaSpriteCache } from '../game/teslaSpritesLoader';
 import { trollSpriteCache } from '../game/trollSpritesLoader';
 import { ArenaId, CharacterId, Difficulty, GameMode } from '../game/types';
+import { gridExitFocus, layoutGridIndex, navFocusClass, useNavigationSurface } from '../game/navigation';
+import type { NavDirection } from '../game/navigation';
 import { PixelPortrait } from './PixelPortrait';
 
 interface StageSelectProps {
@@ -32,6 +34,7 @@ interface StageSelectProps {
   onBack: () => void;
   onFight: () => void;
   onPreviewSound: (kind: 'select' | 'special' | 'victory') => void;
+  onMenuHome: () => void;
 }
 
 function ArenaThumbCanvas({ arenaId }: { arenaId: ArenaId }) {
@@ -90,7 +93,10 @@ export function StageSelect({
   onBack,
   onFight,
   onPreviewSound,
+  onMenuHome,
 }: StageSelectProps) {
+  type ChromeFocus = 'grid' | 'back' | 'mute' | 'fight';
+  const [chromeFocus, setChromeFocus] = useState<ChromeFocus>('grid');
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const confirmedRef = useRef(false);
   const onFightRef = useRef(onFight);
@@ -150,6 +156,62 @@ export function StageSelect({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [arenaId, onSelectArena, onPreviewSound]);
+
+  const tryFight = () => {
+    if (!confirmedRef.current) {
+      confirmedRef.current = true;
+      onFightRef.current();
+    }
+  };
+
+  useNavigationSurface(
+    'stage_select',
+    {
+      authority: 'p1',
+      onNavigate: (dir: NavDirection) => {
+        onPreviewSound('select');
+        const cols =
+          typeof window !== 'undefined' && window.innerWidth >= 1024
+            ? 3
+            : typeof window !== 'undefined' && window.innerWidth >= 640
+              ? 2
+              : 1;
+        if (chromeFocus !== 'grid') {
+          if (chromeFocus === 'back' && (dir === 'right' || dir === 'down')) setChromeFocus('grid');
+          else if (chromeFocus === 'mute' && (dir === 'left' || dir === 'down')) {
+            setChromeFocus(dir === 'left' ? 'back' : 'grid');
+          } else if (chromeFocus === 'fight' && dir === 'up') setChromeFocus('grid');
+          return;
+        }
+        const idx = ARENA_LIST.findIndex((a) => a.id === arenaId);
+        const layout = layoutGridIndex(Math.max(0, idx), cols, ARENA_LIST.length);
+        const exit = gridExitFocus(layout, dir, { left: 'back', down: 'fight', right: 'mute' });
+        if (exit) {
+          setChromeFocus(exit as ChromeFocus);
+          return;
+        }
+        onSelectArena(moveArenaCursor(arenaId, dir, ARENA_LIST, cols));
+      },
+      onSelect: () => {
+        if (chromeFocus === 'grid') setChromeFocus('fight');
+        else if (chromeFocus === 'back') onBackRef.current();
+        else if (chromeFocus === 'mute') onToggleMute();
+        else tryFight();
+      },
+      onConfirm: () => {
+        if (chromeFocus === 'fight') tryFight();
+        else if (chromeFocus === 'back') onBackRef.current();
+        else if (chromeFocus === 'mute') onToggleMute();
+        else setChromeFocus('fight');
+      },
+      onBack: () => {
+        if (chromeFocus === 'grid') onBackRef.current();
+        else setChromeFocus('grid');
+      },
+      onOpenMenu: () => onMenuHome(),
+    },
+    [arenaId, chromeFocus, onSelectArena, onPreviewSound, onMenuHome, onToggleMute]
+  );
 
   // Live animated arena backdrop with selected P1 & P2 fighters standing ready
   useEffect(() => {
@@ -230,7 +292,10 @@ export function StageSelect({
           <button
             type="button"
             onClick={onBack}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-100 cursor-pointer shrink-0 transition-colors"
+            className={navFocusClass(
+              chromeFocus === 'back',
+              'flex items-center gap-1.5 px-3 py-1.5 bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-xs font-bold uppercase tracking-wider text-slate-100 cursor-pointer shrink-0 transition-colors'
+            )}
           >
             <ArrowLeft className="w-4 h-4" />
             Voltar
@@ -246,7 +311,10 @@ export function StageSelect({
               type="button"
               onClick={onToggleMute}
               aria-label={muted ? 'Ativar áudio' : 'Silenciar áudio'}
-              className="w-9 h-9 flex items-center justify-center bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-slate-100 cursor-pointer shrink-0 transition-colors"
+              className={navFocusClass(
+                chromeFocus === 'mute',
+                'w-9 h-9 flex items-center justify-center bg-[#161922]/95 border border-[#687387] hover:border-amber-400 text-slate-100 cursor-pointer shrink-0 transition-colors'
+              )}
             >
               {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
@@ -437,7 +505,10 @@ export function StageSelect({
               type="button"
               data-fight-start="true"
               onClick={onFight}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-7 py-2 bg-gradient-to-b from-red-500 via-red-600 to-red-800 hover:from-red-400 hover:to-red-700 active:translate-y-0.5 border-2 border-[#e2e8f0] text-white font-arcade text-sm font-bold uppercase tracking-wider shadow-[0_0_16px_rgba(220,38,38,0.65)] cursor-pointer transition-all"
+              className={navFocusClass(
+                chromeFocus === 'fight',
+                'w-full sm:w-auto flex items-center justify-center gap-2 px-7 py-2 bg-gradient-to-b from-red-500 via-red-600 to-red-800 hover:from-red-400 hover:to-red-700 active:translate-y-0.5 border-2 border-[#e2e8f0] text-white font-arcade text-sm font-bold uppercase tracking-wider shadow-[0_0_16px_rgba(220,38,38,0.65)] cursor-pointer transition-all'
+              )}
             >
               <Swords className="w-4 h-4" />
               LUTAR!

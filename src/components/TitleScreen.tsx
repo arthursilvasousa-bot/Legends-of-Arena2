@@ -9,6 +9,8 @@ import {
   computeIntroPhases,
   moveTitleMenuIndex,
 } from '../game/titleMenuHelpers';
+import { useNavigationSurface } from '../game/navigation';
+import type { NavDirection } from '../game/navigation';
 import { TITLE_HEIGHT, TITLE_WIDTH, TitleSceneRenderer } from '../game/titleSceneRenderer';
 import { HowToPlayModal } from './HowToPlayModal';
 import { PixelHandCursor } from './PixelHandCursor';
@@ -22,6 +24,7 @@ interface TitleScreenProps {
   onPlayArcade: () => void;
   onPlayVersus: () => void;
   onOpenTournament: () => void;
+  onMenuHome: () => void;
 }
 
 let hasPlayedTitleIntro = false;
@@ -34,6 +37,7 @@ export function TitleScreen({
   onPlayArcade,
   onPlayVersus,
   onOpenTournament,
+  onMenuHome,
 }: TitleScreenProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<TitleSceneRenderer | null>(null);
@@ -209,6 +213,38 @@ export function TitleScreen({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [introPhases.isReady, subPanel, transitioningOut, selectedIndex, activateOption, unlockAndStartMenuBgm]);
+
+  useNavigationSurface(
+    'title',
+    {
+      enabled: introPhases.isReady && subPanel === 'none' && !transitioningOut,
+      authority: 'p1',
+      onNavigate: (dir: NavDirection) => {
+        if (dir !== 'up' && dir !== 'down') return;
+        unlockAndStartMenuBgm();
+        soundEngine.playUiSelect();
+        const delta = dir === 'up' ? -1 : 1;
+        setSelectedIndex((prev) => moveTitleMenuIndex(prev, delta));
+      },
+      onConfirm: () => {
+        const item = TITLE_MENU_ITEMS[selectedIndex];
+        if (item) activateOption(item.id, selectedIndex);
+      },
+      onSelect: () => {
+        const item = TITLE_MENU_ITEMS[selectedIndex];
+        if (item) activateOption(item.id, selectedIndex);
+      },
+      onOpenMenu: () => {
+        if (subPanel !== 'none') {
+          soundEngine.playUiBack();
+          setSubPanel('none');
+          return;
+        }
+        onMenuHome();
+      },
+    },
+    [introPhases.isReady, subPanel, transitioningOut, selectedIndex, activateOption, unlockAndStartMenuBgm, onMenuHome]
+  );
 
   const handleMouseMove = (e: React.MouseEvent<HTMLElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -417,6 +453,7 @@ export function TitleScreen({
           settings={settings}
           onChange={onUpdateSettings}
           onClose={() => setSubPanel('none')}
+          onMenuHome={onMenuHome}
           onPreviewSound={(kind) => {
             soundEngine.unlock();
             if (kind === 'select') soundEngine.playUiSelect();
@@ -434,6 +471,7 @@ export function TitleScreen({
             soundEngine.playUiBack();
             setSubPanel('none');
           }}
+          onMenuHome={onMenuHome}
         />
       )}
     </main>

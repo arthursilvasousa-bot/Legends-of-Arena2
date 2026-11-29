@@ -34,7 +34,13 @@ import {
 } from '../game/input';
 import { PixelPortrait } from './PixelPortrait';
 import { GamepadConfigPanel } from './GamepadConfigPanel';
+import { MobileHostPanel } from './MobileHostPanel';
+import { getMobileHostSession } from '../game/input/mobile/mobileHostSession';
+import { registerCombatRouterForInspect } from '../game/input/mobile/mobileHostInspect';
+import { bindCombatInputRouterForMobileHost } from '../game/input/mobile/mobileHostAppBinding';
 import type { DeviceSessionRecord } from '../game/input/types';
+import { useNavigationSurface } from '../game/navigation';
+import type { NavDirection } from '../game/navigation';
 
 function isP1MovementCode(code: string): boolean {
   return code === 'KeyA' || code === 'KeyD' || code === 'KeyW' || code === 'KeyS' || code === 'KeyH' || code === 'KeyY';
@@ -163,6 +169,8 @@ export function FightArena({
   const timerTextRef = useRef<HTMLDivElement | null>(null);
 
   const [isPaused, setIsPaused] = useState(false);
+  const [pauseMenuIndex, setPauseMenuIndex] = useState(0);
+  const [gameOverMenuIndex, setGameOverMenuIndex] = useState(0);
   const [showTouch, setShowTouch] = useState(() => {
     if (typeof window === 'undefined') return false;
     return window.innerWidth < 920 || 'ontouchstart' in window;
@@ -258,6 +266,20 @@ export function FightArena({
     special3: false,
   });
 
+  const refreshControllerUi = useCallback(() => {
+    const router = combatRouterRef.current;
+    const rt = getInstalledInputRuntime();
+    setControllerUi(router?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
+  }, []);
+
+  useEffect(() => {
+    if (!isPaused) return;
+    const session = getMobileHostSession();
+    refreshControllerUi();
+    const unsubClient = session.client.subscribe(() => refreshControllerUi());
+    return unsubClient;
+  }, [isPaused, refreshControllerUi]);
+
   const syncPaused = useCallback(
     (next: boolean) => {
       const router = combatRouterRef.current;
@@ -287,16 +309,31 @@ export function FightArena({
   );
 
   useEffect(() => {
+    if (isPaused) setPauseMenuIndex(0);
+  }, [isPaused]);
+
+  useEffect(() => {
     combatRouterRef.current?.setMode(mode);
   }, [mode]);
 
   useEffect(() => {
-    combatRouterRef.current?.onMatchBegin();
     combatRouterRef.current?.attachToRuntime(getInstalledInputRuntime());
-    return () => {
+    const session = getMobileHostSession();
+    const router = combatRouterRef.current;
+    router?.attachMobileBridge(session.bridge);
+    bindCombatInputRouterForMobileHost(router);
+    registerCombatRouterForInspect(router);
+    const unsubBridge = session.bridge.subscribe(() => {
+      if (pausedRef.current) refreshControllerUi();
+    });
+  return () => {
+      unsubBridge();
+      bindCombatInputRouterForMobileHost(null);
+      registerCombatRouterForInspect(null);
+      combatRouterRef.current?.attachMobileBridge(null);
       combatRouterRef.current?.dispose();
     };
-  }, []);
+  }, [refreshControllerUi]);
 
   const handleRestartMatch = useCallback(() => {
     soundEngine.playUiConfirm();
@@ -304,7 +341,9 @@ export function FightArena({
     heldCodesRef.current.clear();
     combatRouterRef.current?.clearKeyboardQueues(keyboardQueuesRef.current);
     combatRouterRef.current?.onMatchBegin();
-    setP1GamepadActive(combatRouterRef.current?.usesGamepad(1) ?? false);
+    setP1GamepadActive(
+      (combatRouterRef.current?.usesGamepad(1) || combatRouterRef.current?.usesMobile(1)) ?? false
+    );
     syncPaused(false);
     setHud({
       roundNumber: 1,
@@ -354,6 +393,150 @@ export function FightArena({
       elapsedTime: 0,
     });
   }, [p1Char, p2Char, arenaId, mode, difficulty, syncPaused]);
+
+  const gameOverActionCount = useCallback(() => {
+    let n = 0;
+    if (tournamentActive && onReturnToTournament) n += 1;
+    if (!tournamentActive && mode === 'arcade' && hud.winnerSlot === 1 && arcadeStage < arcadeTotalStages) n += 1;
+    n += 1; // jogar novamente
+    if (!tournamentActive) n += 1;
+    n += 1; // menu
+    return n;
+  }, [tournamentActive, onReturnToTournament, mode, hud.winnerSlot, arcadeStage, arcadeTotalStages]);
+
+  const activateGameOverIndex = useCallback(
+    (index: number) => {
+      let cursor = 0;
+      if (tournamentActive && onReturnToTournament) {
+        if (index === cursor) {
+          onReturnToTournament();
+          return;
+        }
+        cursor += 1;
+      }
+      if (!tournamentActive && mode === 'arcade' && hud.winnerSlot === 1 && arcadeStage < arcadeTotalStages) {
+        if (index === cursor) {
+          onNextArcadeOpponent();
+          return;
+        }
+        cursor += 1;
+      }
+      if (index === cursor) {
+        handleRestartMatch();
+        return;
+      }
+      cursor += 1;
+      if (!tournamentActive) {
+        if (index === cursor) {
+          onGoToSelect();
+          return;
+        }
+        cursor += 1;
+      }
+      if (index === cursor) onGoToTitle();
+    },
+    [
+      tournamentActive,
+      onReturnToTournament,
+      mode,
+      hud.winnerSlot,
+      arcadeStage,
+      arcadeTotalStages,
+      onNextArcadeOpponent,
+      handleRestartMatch,
+      onGoToSelect,
+      onGoToTitle,
+    ]
+  );
+
+  const activatePauseMenuIndex = useCallback(
+    (index: number) => {
+      if (index === 0) {
+        refreshControllerUi();
+        syncPaused(false);
+      } else if (index === 1) {
+        handleRestartMatch();
+      } else if (index === 2) {
+        if (tournamentActive && onReturnToTournament) onReturnToTournament();
+        else onGoToSelect();
+      } else if (index === 3) {
+        onGoToTitle();
+      }
+    },
+    [
+      refreshControllerUi,
+      syncPaused,
+      handleRestartMatch,
+      tournamentActive,
+      onReturnToTournament,
+      onGoToSelect,
+      onGoToTitle,
+    ]
+  );
+
+  const navContext =
+    isPaused && hud.roundPhase !== 'match_over'
+      ? 'pause_menu'
+      : hud.roundPhase === 'match_over'
+        ? 'game_over'
+        : 'combat';
+
+  useNavigationSurface(
+    navContext,
+    {
+      enabled: !configSession,
+      authority: 'either',
+      onNavigate: (dir: NavDirection) => {
+        if (hud.roundPhase === 'match_over') {
+          const max = Math.max(0, gameOverActionCount() - 1);
+          if (dir === 'up') setGameOverMenuIndex((i) => Math.max(0, i - 1));
+          else if (dir === 'down') setGameOverMenuIndex((i) => Math.min(max, i + 1));
+          return;
+        }
+        if (!isPaused) return;
+        if (dir === 'up') setPauseMenuIndex((i) => Math.max(0, i - 1));
+        else if (dir === 'down') setPauseMenuIndex((i) => Math.min(3, i + 1));
+      },
+      onConfirm: () => {
+        if (!isPaused) return;
+        if (pauseMenuIndex === 0 && controllerUi?.canResume === false) return;
+        activatePauseMenuIndex(pauseMenuIndex);
+      },
+      onSelect: () => {
+        if (isPaused) {
+          if (pauseMenuIndex === 0 && controllerUi?.canResume === false) return;
+          activatePauseMenuIndex(pauseMenuIndex);
+          return;
+        }
+        if (hud.roundPhase === 'match_over') {
+          activateGameOverIndex(gameOverMenuIndex);
+        }
+      },
+      onOpenMenu: () => {
+        if (isPaused) return;
+        if (hud.roundPhase === 'match_over') {
+          onGoToTitle();
+          return;
+        }
+        syncPaused(true);
+      },
+    },
+    [
+      navContext,
+      isPaused,
+      hud.roundPhase,
+      pauseMenuIndex,
+      gameOverMenuIndex,
+      configSession,
+      controllerUi,
+      activatePauseMenuIndex,
+      activateGameOverIndex,
+      gameOverActionCount,
+      refreshControllerUi,
+      syncPaused,
+      onGoToTitle,
+    ]
+  );
 
   // Reset match if matchup/arena props change
   useEffect(() => {
@@ -463,6 +646,7 @@ export function FightArena({
       const state = matchRef.current;
 
       const router = combatRouterRef.current;
+      getMobileHostSession().bridge.runWatchdog(now);
       if (router?.consumePauseRequest() && !pausedRef.current && state.roundPhase !== 'match_over') {
         syncPaused(true);
         const rt = getInstalledInputRuntime();
@@ -1333,9 +1517,29 @@ export function FightArena({
                 Controles
               </div>
               <p className="text-slate-400 mb-2">
-                P1: {controllerUi?.p1.source === 'gamepad' ? 'Gamepad' : 'Teclado'} · P2:{' '}
-                {mode === 'arcade' ? 'IA' : controllerUi?.p2.source === 'gamepad' ? 'Gamepad' : 'Teclado'}
+                P1:{' '}
+                {controllerUi?.p1.source === 'gamepad'
+                  ? 'Gamepad'
+                  : controllerUi?.p1.source === 'mobile'
+                    ? 'Celular'
+                    : 'Teclado'}{' '}
+                · P2:{' '}
+                {mode === 'arcade'
+                  ? 'IA'
+                  : controllerUi?.p2.source === 'gamepad'
+                    ? 'Gamepad'
+                    : controllerUi?.p2.source === 'mobile'
+                      ? 'Celular'
+                      : 'Teclado'}
               </p>
+              <div className="mb-4 border-t border-[#3c2d57] pt-3">
+                <MobileHostPanel
+                  mode={mode}
+                  router={combatRouterRef.current}
+                  combatPaused={isPaused}
+                  compact
+                />
+              </div>
               {(controllerUi?.availableSessions.length ?? 0) === 0 ? (
                 <p className="text-slate-500">Nenhum gamepad detectado.</p>
               ) : (
@@ -1430,7 +1634,9 @@ export function FightArena({
                       const rt = getInstalledInputRuntime();
                       const reg = rt?.getView().registry;
                       if (reg && combatRouterRef.current?.confirmPendingAssignment(reg)) {
-                        setP1GamepadActive(combatRouterRef.current.usesGamepad(1));
+                        setP1GamepadActive(
+                          combatRouterRef.current.usesGamepad(1) || combatRouterRef.current.usesMobile(1)
+                        );
                         setPendingAssignSession(null);
                         heldCodesRef.current.clear();
                         setControllerUi(combatRouterRef.current.getPublicView(reg));
@@ -1464,7 +1670,9 @@ export function FightArena({
                     );
                   }}
                   onApplied={() => {
-                    setP1GamepadActive(combatRouterRef.current?.usesGamepad(1) ?? false);
+                    setP1GamepadActive(
+      (combatRouterRef.current?.usesGamepad(1) || combatRouterRef.current?.usesMobile(1)) ?? false
+    );
                     heldCodesRef.current.clear();
                     combatRouterRef.current?.clearKeyboardQueues(keyboardQueuesRef.current);
                   }}
@@ -1475,16 +1683,23 @@ export function FightArena({
             <div className="flex flex-col gap-2.5">
               <button
                 type="button"
-                onClick={() => syncPaused(false)}
+                onClick={() => {
+                  refreshControllerUi();
+                  syncPaused(false);
+                }}
                 disabled={controllerUi?.canResume === false}
-                className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 text-[#09070d] font-arcade text-sm font-bold uppercase cursor-pointer"
+                className={`w-full py-2.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-[#09070d] font-arcade text-sm font-bold uppercase cursor-pointer ${
+                  pauseMenuIndex === 0 ? 'ring-2 ring-cyan-300 ring-offset-2 ring-offset-[#140e1f]' : ''
+                }`}
               >
                 Continuar
               </button>
               <button
                 type="button"
                 onClick={handleRestartMatch}
-                className="w-full py-2.5 bg-[#221836] hover:bg-[#2d2047] border border-[#493769] text-white font-bold text-sm uppercase cursor-pointer"
+                className={`w-full py-2.5 bg-[#221836] hover:bg-[#2d2047] border border-[#493769] text-white font-bold text-sm uppercase cursor-pointer ${
+                  pauseMenuIndex === 1 ? 'ring-2 ring-cyan-300 ring-offset-2 ring-offset-[#140e1f]' : ''
+                }`}
               >
                 Reiniciar Combate
               </button>
@@ -1492,7 +1707,9 @@ export function FightArena({
                 <button
                   type="button"
                   onClick={onReturnToTournament}
-                  className="w-full py-2.5 bg-[#221836] hover:bg-[#2d2047] border border-[#493769] text-white font-bold text-sm uppercase cursor-pointer"
+                  className={`w-full py-2.5 bg-[#221836] hover:bg-[#2d2047] border border-[#493769] text-white font-bold text-sm uppercase cursor-pointer ${
+                    pauseMenuIndex === 2 ? 'ring-2 ring-cyan-300 ring-offset-2 ring-offset-[#140e1f]' : ''
+                  }`}
                 >
                   Voltar ao Torneio
                 </button>
@@ -1500,7 +1717,9 @@ export function FightArena({
                 <button
                   type="button"
                   onClick={onGoToSelect}
-                  className="w-full py-2.5 bg-[#221836] hover:bg-[#2d2047] border border-[#493769] text-white font-bold text-sm uppercase cursor-pointer"
+                  className={`w-full py-2.5 bg-[#221836] hover:bg-[#2d2047] border border-[#493769] text-white font-bold text-sm uppercase cursor-pointer ${
+                    pauseMenuIndex === 2 ? 'ring-2 ring-cyan-300 ring-offset-2 ring-offset-[#140e1f]' : ''
+                  }`}
                 >
                   Seleção de Lutadores
                 </button>
@@ -1508,7 +1727,9 @@ export function FightArena({
               <button
                 type="button"
                 onClick={onGoToTitle}
-                className="w-full py-2.5 bg-[#191127] hover:bg-[#251938] border border-[#3a2b54] text-slate-300 font-bold text-sm uppercase cursor-pointer"
+                className={`w-full py-2.5 bg-[#191127] hover:bg-[#251938] border border-[#3a2b54] text-slate-300 font-bold text-sm uppercase cursor-pointer ${
+                  pauseMenuIndex === 3 ? 'ring-2 ring-cyan-300 ring-offset-2 ring-offset-[#140e1f]' : ''
+                }`}
               >
                 Menu Principal
               </button>
