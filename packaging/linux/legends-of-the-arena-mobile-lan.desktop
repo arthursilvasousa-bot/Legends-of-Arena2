@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Legends of the Arena (Mobile LAN)
+Comment=Start with mobile phone controller over LAN (explicit LAN exposure)
+Exec=/usr/bin/legends-of-the-arena-mobile-lan
+Icon=legends-of-the-arena
+Terminal=false
+Categories=Game;
+StartupNotify=true
+Actions=Stop;
+
+[Desktop Action Stop]
+Name=Stop Game
+Exec=/usr/bin/legends-of-the-arena-stop

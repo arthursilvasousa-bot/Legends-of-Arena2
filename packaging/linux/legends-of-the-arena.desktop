@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Legends of the Arena
+GenericName=Fighting Game
+Comment=2D arcade-style fighting game (local keyboard and gamepads)
+Exec=/usr/bin/legends-of-the-arena
+Icon=legends-of-the-arena
+Terminal=false
+Categories=Game;
+Keywords=fight;arcade;multiplayer;
+StartupNotify=true
+Actions=Stop;
+
+[Desktop Action Stop]
+Name=Stop Game
+Exec=/usr/bin/legends-of-the-arena-stop

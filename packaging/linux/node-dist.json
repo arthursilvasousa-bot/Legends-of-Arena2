@@ -1,0 +1,7 @@
+{
+  "version": "22.12.0",
+  "platform": "linux",
+  "arch": "x64",
+  "officialBaseUrl": "https://nodejs.org/dist",
+  "artifact": "node-v22.12.0-linux-x64.tar.xz"
+}

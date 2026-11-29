@@ -1,0 +1,6 @@
+{
+  "name": "Legends of the Arena",
+  "version": "0.1.0",
+  "debianPackage": "legends-of-the-arena",
+  "maintainer": "Legends of the Arena Packaging <packaging@localhost>"
+}
