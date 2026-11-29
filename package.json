@@ -9,11 +9,18 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit && tsc --noEmit -p server/mobile/tsconfig.json",
+    "lint": "tsc --noEmit && tsc --noEmit -p tsconfig.runtime.json && tsc --noEmit -p server/mobile/tsconfig.json",
     "lint:mobile": "tsc --noEmit -p server/mobile/tsconfig.json",
     "mobile:host": "node --import tsx server/mobile/cli.ts --enabled",
     "mobile:host:lan": "node --import tsx server/mobile/cli.ts --enabled --lan",
-    "test:mobile": "node --import tsx --test server/mobile/tests/*.test.ts"
+    "test:mobile": "node --import tsx --test server/mobile/tests/*.test.ts",
+    "test:production": "node --import tsx --test runtime/*.test.ts",
+    "build:production": "node scripts/build-production.mjs",
+    "start:production": "node release/loa-runtime/launcher.mjs",
+    "package:linux": "node scripts/package-linux.mjs",
+    "package:linux:deb": "node scripts/package-linux.mjs --deb",
+    "package:linux:portable": "node scripts/package-linux.mjs --portable",
+    "test:linux-packaging": "node --import tsx --test packaging/linux/tests/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
