@@ -4,7 +4,8 @@
 
 import { createEmptyInput } from '../combatEngine';
 import type { GameMode, InputState } from '../types';
-import type { ControllerProfile } from './profiles/types';
+import type { ControllerProfile, LogicalInputOptions } from './profiles/types';
+import { DEFAULT_LOGICAL_INPUT_OPTIONS } from './profiles/types';
 import { MODERN_PROFILE } from './profiles/presets';
 import { recommendModernProfile, validateProfileForSnapshot } from './profiles/validation';
 import type { DeviceRegistryView, DeviceSessionId, DeviceSessionRecord } from './types';
@@ -31,6 +32,7 @@ export interface PendingGamepadAssignment {
   slot: PlayerSlot;
   sessionId: DeviceSessionId;
   profile: ControllerProfile;
+  logicalOptions: LogicalInputOptions;
 }
 
 export interface SlotRecoveryPending {
@@ -92,8 +94,11 @@ export class CombatInputRouter {
   private pauseRequested = false;
   private combatActive = false;
   private readonly overriddenProfiles = new Map<DeviceSessionId, ControllerProfile>();
+  private readonly sessionLogicalOptions = new Map<DeviceSessionId, LogicalInputOptions>();
   private runtimeUnsubscribe: (() => void) | null = null;
   private readonly processedPublicationKeys = new Set<string>();
+  private inputSuspended = false;
+  private assignmentAllowed = false;
 
   constructor(options: CombatInputRouterOptions) {
     this.mode = options.mode;
@@ -171,6 +176,22 @@ export class CombatInputRouter {
     return true;
   }
 
+  setInputSuspended(suspended: boolean): void {
+    this.inputSuspended = suspended;
+    if (suspended) {
+      this.clearLogicalCombatState('config_suspend');
+    }
+  }
+
+  isInputSuspended(): boolean {
+    return this.inputSuspended;
+  }
+
+  /** Allow gamepad profile assignment while combat is active (pause menu). */
+  setAssignmentAllowed(allowed: boolean): void {
+    this.assignmentAllowed = allowed;
+  }
+
   setProfileOverride(sessionId: DeviceSessionId, profile: ControllerProfile): void {
     this.overriddenProfiles.set(sessionId, profile);
   }
@@ -184,6 +205,7 @@ export class CombatInputRouter {
     const prev = slot === 1 ? this.p1 : this.p2;
     if (prev.sessionId) {
       this.adapter.resetSession(prev.sessionId, 'assign_keyboard');
+      this.sessionLogicalOptions.delete(prev.sessionId);
     }
     const next: SlotAssignment = { source: 'keyboard', sessionId: null, profile: null };
     if (slot === 1) this.p1 = next;
@@ -194,6 +216,22 @@ export class CombatInputRouter {
   }
 
   queueGamepadAssignment(slot: PlayerSlot, sessionId: DeviceSessionId, registry: DeviceRegistryView): boolean {
+    const profile = this.resolveProfileForSession(sessionId, registry);
+    if (!profile) return false;
+    return this.queueGamepadWithProfile(slot, sessionId, profile, registry);
+  }
+
+  queueGamepadWithProfile(
+    slot: PlayerSlot,
+    sessionId: DeviceSessionId,
+    profile: ControllerProfile,
+    registry: DeviceRegistryView,
+    logicalOptions: LogicalInputOptions = DEFAULT_LOGICAL_INPUT_OPTIONS
+  ): boolean {
+    if (this.combatActive && !this.assignmentAllowed) {
+      const current = slot === 1 ? this.p1 : this.p2;
+      if (current.source === 'gamepad') return false;
+    }
     if (slot === 2 && this.mode === 'arcade') return false;
     const otherSlot: PlayerSlot = slot === 1 ? 2 : 1;
     const other = otherSlot === 1 ? this.p1 : this.p2;
@@ -202,19 +240,37 @@ export class CombatInputRouter {
     const rec = registry.sessions.find((s) => s.sessionId === sessionId);
     if (!rec || rec.connectionState !== 'connected' || !rec.latestSnapshot) return false;
 
-    const profile = this.resolveProfile(rec);
-    if (!profile) return false;
-
     const validation = validateProfileForSnapshot(profile, rec.latestSnapshot);
     if (!validation.valid) return false;
 
-    this.pending = { slot, sessionId, profile };
+    this.pending = { slot, sessionId, profile, logicalOptions };
     return true;
+  }
+
+  applyProfileToSlotAfterConfig(
+    slot: PlayerSlot,
+    sessionId: DeviceSessionId,
+    profile: ControllerProfile,
+    logicalOptions: LogicalInputOptions = DEFAULT_LOGICAL_INPUT_OPTIONS
+  ): void {
+    const prev = slot === 1 ? this.p1 : this.p2;
+    if (prev.sessionId && prev.sessionId !== sessionId) {
+      this.adapter.resetSession(prev.sessionId, 'reassign');
+    }
+    this.sessionLogicalOptions.set(sessionId, logicalOptions);
+    this.adapter.configureSession(sessionId, profile, logicalOptions);
+    const assignment: SlotAssignment = { source: 'gamepad', sessionId, profile };
+    if (slot === 1) this.p1 = assignment;
+    else this.p2 = assignment;
+    this.overriddenProfiles.set(sessionId, profile);
+    this.slotRecovery.delete(slot);
+    this.pending = null;
+    this.clearLogicalCombatState('profile_config');
   }
 
   confirmPendingAssignment(registry: DeviceRegistryView): boolean {
     if (!this.pending) return false;
-    const { slot, sessionId, profile } = this.pending;
+    const { slot, sessionId, profile, logicalOptions } = this.pending;
     const rec = registry.sessions.find((s) => s.sessionId === sessionId);
     if (!rec || rec.connectionState !== 'connected' || !rec.latestSnapshot) {
       this.pending = null;
@@ -230,9 +286,8 @@ export class CombatInputRouter {
     if (prev.sessionId && prev.sessionId !== sessionId) {
       this.adapter.resetSession(prev.sessionId, 'reassign');
     }
-    const session = this.adapter.getOrCreateSession(sessionId);
-    session.setProfile(profile);
-    session.reset('assign_confirm');
+    this.sessionLogicalOptions.set(sessionId, logicalOptions);
+    this.adapter.configureSession(sessionId, profile, logicalOptions);
     const assignment: SlotAssignment = { source: 'gamepad', sessionId, profile };
     if (slot === 1) this.p1 = assignment;
     else this.p2 = assignment;
@@ -399,18 +454,29 @@ export class CombatInputRouter {
     snapshot: import('./types').DeviceSnapshot,
     timestampMs: number
   ): void {
+    if (this.inputSuspended) return;
     const slot = this.slotForSession(sessionId);
     if (slot === null) return;
     const assignment = slot === 1 ? this.p1 : this.p2;
     const logical = this.adapter.getOrCreateSession(sessionId);
+    const storedOptions = this.sessionLogicalOptions.get(sessionId) ?? DEFAULT_LOGICAL_INPUT_OPTIONS;
     if (!logical.getProfile() && assignment.profile) {
-      logical.setProfile(assignment.profile);
+      this.adapter.configureSession(sessionId, assignment.profile, storedOptions);
     }
     const processed = logical.process(snapshot, timestampMs);
     if (!processed.sessionMatched || !processed.profileAccepted) return;
     if (processed.frame.pausePressed) {
       this.pauseRequested = true;
     }
+  }
+
+  resolveProfileForSession(
+    sessionId: DeviceSessionId,
+    registry: DeviceRegistryView
+  ): ControllerProfile | null {
+    const rec = registry.sessions.find((s) => s.sessionId === sessionId);
+    if (!rec) return null;
+    return this.resolveProfile(rec);
   }
 
   private resolveProfile(rec: DeviceSessionRecord): ControllerProfile | null {

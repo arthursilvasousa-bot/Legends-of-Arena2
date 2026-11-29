@@ -33,6 +33,8 @@ import {
   type KeyboardQueues,
 } from '../game/input';
 import { PixelPortrait } from './PixelPortrait';
+import { GamepadConfigPanel } from './GamepadConfigPanel';
+import type { DeviceSessionRecord } from '../game/input/types';
 
 function isP1MovementCode(code: string): boolean {
   return code === 'KeyA' || code === 'KeyD' || code === 'KeyW' || code === 'KeyS' || code === 'KeyH' || code === 'KeyY';
@@ -238,6 +240,7 @@ export function FightArena({
   }
   const [controllerUi, setControllerUi] = useState<CombatInputRouterPublicView | null>(null);
   const [pendingAssignSession, setPendingAssignSession] = useState<string | null>(null);
+  const [configSession, setConfigSession] = useState<DeviceSessionRecord | null>(null);
   const [p1GamepadActive, setP1GamepadActive] = useState(false);
   const touchHeldRef = useRef<{
     left: boolean;
@@ -261,6 +264,7 @@ export function FightArena({
       if (!next && router && !router.canResume()) {
         return;
       }
+      router?.setAssignmentAllowed(next);
       if (next) {
         router?.onPause();
         router?.clearKeyboardQueues(keyboardQueuesRef.current);
@@ -271,6 +275,9 @@ export function FightArena({
       pausedRef.current = next;
       setIsPaused(next);
       onPauseChange(next);
+      if (!next) {
+        setConfigSession(null);
+      }
       if (next) {
         const rt = getInstalledInputRuntime();
         setControllerUi(router?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
@@ -1336,9 +1343,22 @@ export function FightArena({
                   {controllerUi?.availableSessions.map((s) => (
                     <li key={s.sessionId} className="flex flex-wrap items-center gap-2">
                       <span className="truncate flex-1 min-w-0">{s.label}</span>
-                      {!s.profileAccepted && (
-                        <span className="text-rose-300 text-[10px]">perfil inválido</span>
+                      {!s.profileAccepted && !s.recommendedModern && (
+                        <span className="text-rose-300 text-[10px]">configurar perfil</span>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const rt = getInstalledInputRuntime();
+                          const rec = rt
+                            ?.getView()
+                            .registry.sessions.find((r) => r.sessionId === s.sessionId);
+                          if (rec) setConfigSession(rec);
+                        }}
+                        className="px-2 py-0.5 border border-amber-600/60 text-[10px] uppercase cursor-pointer"
+                      >
+                        Configurar
+                      </button>
                       <button
                         type="button"
                         disabled={!s.profileAccepted}
@@ -1422,6 +1442,34 @@ export function FightArena({
                   </button>
                 )}
               </div>
+              {configSession && combatRouterRef.current && (
+                <GamepadConfigPanel
+                  session={configSession}
+                  registry={getInstalledInputRuntime()?.getView().registry ?? {
+                    apiStatus: 'unavailable',
+                    lastQueryMs: 0,
+                    lastError: null,
+                    connectedCount: 0,
+                    sessions: [],
+                    generation: 0,
+                  }}
+                  runtime={getInstalledInputRuntime() ?? null}
+                  router={combatRouterRef.current}
+                  mode={mode}
+                  onClose={() => {
+                    setConfigSession(null);
+                    const rt = getInstalledInputRuntime();
+                    setControllerUi(
+                      combatRouterRef.current?.getPublicView(rt?.getView()?.registry ?? null) ?? null
+                    );
+                  }}
+                  onApplied={() => {
+                    setP1GamepadActive(combatRouterRef.current?.usesGamepad(1) ?? false);
+                    heldCodesRef.current.clear();
+                    combatRouterRef.current?.clearKeyboardQueues(keyboardQueuesRef.current);
+                  }}
+                />
+              )}
             </div>
 
             <div className="flex flex-col gap-2.5">

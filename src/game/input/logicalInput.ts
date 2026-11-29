@@ -79,9 +79,23 @@ export function createEmptyLogicalFrame(): LogicalInputFrame {
 
 type Face = { rising: boolean; falling: boolean; held: boolean; pressed: boolean };
 
+export function effectiveNormalizationForSession(
+  profile: ControllerProfile,
+  options: LogicalInputOptions
+): ReturnType<typeof normalizationOptionsForProfile> {
+  const fromProfile = normalizationOptionsForProfile(profile);
+  return {
+    ...fromProfile,
+    deadzone: options.normalization.deadzone,
+    triggerActivate: options.normalization.triggerActivate,
+    triggerRelease: options.normalization.triggerRelease,
+    triggerButtonIndices: fromProfile.triggerButtonIndices,
+  };
+}
+
 export class LogicalInputSession {
   private readonly sessionId: DeviceSessionId;
-  private readonly options: LogicalInputOptions;
+  private options: LogicalInputOptions;
   private readonly normalizerState: NormalizerSessionState;
   private comboResolver: ComboResolver | null = null;
   private profile: ControllerProfile | null = null;
@@ -117,13 +131,34 @@ export class LogicalInputSession {
 
   setProfile(profile: ControllerProfile): void {
     this.profile = profile;
+    this.rebuildComboResolver();
+    this.reset('profile_change');
+  }
+
+  setLogicalOptions(options: LogicalInputOptions): void {
+    this.options = {
+      normalization: options.normalization,
+      combo: sanitizeComboOptions(options.combo),
+    };
+    this.rebuildComboResolver();
+    this.reset('options_change');
+  }
+
+  getLogicalOptions(): LogicalInputOptions {
+    return {
+      normalization: { ...this.options.normalization, triggerButtonIndices: [...this.options.normalization.triggerButtonIndices] },
+      combo: { ...this.options.combo },
+    };
+  }
+
+  private rebuildComboResolver(): void {
+    const profile = this.profile;
     this.comboResolver =
-      profile.kind === 'classic4'
+      profile?.kind === 'classic4'
         ? new ComboResolver('classic4', this.options.combo)
-        : profile.kind === 'six'
+        : profile?.kind === 'six'
           ? new ComboResolver('six', this.options.combo)
           : null;
-    this.reset('profile_change');
   }
 
   reset(_reason?: string): void {
@@ -174,7 +209,7 @@ export class LogicalInputSession {
     const duplicateGeneration = snapshot.snapshotGeneration === this.lastSnapshotGeneration;
     this.lastSnapshotGeneration = snapshot.snapshotGeneration;
 
-    const normOptions = normalizationOptionsForProfile(profile);
+    const normOptions = effectiveNormalizationForSession(profile, this.options);
     const directionConfig = directionConfigForProfile(profile);
     const normalized = normalizePhysicalFrame(
       snapshot,
@@ -488,6 +523,16 @@ export class LogicalInputAdapter {
 
   resetSession(sessionId: DeviceSessionId, reason?: string): void {
     this.sessions.get(sessionId)?.reset(reason);
+  }
+
+  configureSession(
+    sessionId: DeviceSessionId,
+    profile: ControllerProfile,
+    options: LogicalInputOptions
+  ): void {
+    const session = this.getOrCreateSession(sessionId);
+    session.setLogicalOptions(options);
+    session.setProfile(profile);
   }
 
   resetAll(reason?: string): void {

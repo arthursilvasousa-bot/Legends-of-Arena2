@@ -87,6 +87,7 @@ export {
 export {
   LogicalInputSession,
   LogicalInputAdapter,
+  effectiveNormalizationForSession,
   createEmptyLogicalFrame,
   type LogicalInputFrame,
   type LogicalInputView,
@@ -111,3 +112,35 @@ export {
   type TouchHeldState,
   type KeyboardQueues,
 } from './keyboardCombatInput';
+
+export {
+  PhysicalInputCapture,
+  type CaptureTarget,
+  type CaptureResult,
+  type CaptureState,
+} from './physicalCapture';
+
+export {
+  INPUT_STORAGE_KEY,
+  INPUT_STORAGE_SCHEMA_VERSION,
+  loadInputStorage,
+  saveInputStorage,
+  defaultInputStorage,
+  normalizeStorage,
+  savedProfileToController,
+  validateSavedForDevice,
+  createNewCustomProfileId,
+  PRESET_CLASSIC4_ID,
+  PRESET_SIX_ID,
+  type SavedInputProfileV1,
+  type InputStorageV1,
+} from './inputPersistence';
+
+export { bindingFieldsForKind, createEmptyDraft, fieldLabel, type BindingField } from './profileDraft';
+
+export {
+  savedProfileToLogicalOptions,
+  logicalOptionsFromDraft,
+} from './inputPersistence';
+
+export { applyDirectionCapture, isDirectionCaptureField, type DirectionCaptureField } from './directionCaptureApply';
