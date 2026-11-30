@@ -214,3 +214,24 @@ test('BUG-INPUT-003: apiPresent acompanha mock', () => {
   assert.equal(q.ok, false);
   if (!q.ok) assert.equal(q.reason, 'unavailable');
 });
+
+test('runtime event: gamepadconnected usa event.gamepad quando getGamepads ainda retorna vazio', () => {
+  sessionSeq = 0;
+  const { runtime } = createRuntime(() => []);
+  const { hooks, emit } = createMockHooks();
+  runtime.start(hooks);
+  assert.equal(runtime.getView().registry.connectedCount, 0);
+  emit('gamepadconnected', {
+    gamepad: {
+      id: 'Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)',
+      index: 0,
+      mapping: 'standard',
+      connected: true,
+      buttons: Array.from({ length: 16 }, () => ({ pressed: false, value: 0, touched: false })),
+      axes: [0, 0, 0, 0],
+    },
+  } as unknown as Event);
+  assert.equal(runtime.getView().registry.connectedCount, 1);
+  assert.match(runtime.getView().registry.sessions[0].browserId, /Xbox Wireless Controller/);
+  runtime.stop();
+});

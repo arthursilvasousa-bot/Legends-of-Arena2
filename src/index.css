@@ -112,4 +112,102 @@
   animation: victoryQuoteReveal 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* --- Combat HUD Slanted Geometry & Dynamic States --- */
+.hud-slant-p1-outer {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 16px 100%);
+}
+.hud-slant-p1-inner {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 14px 100%);
+}
+.hud-slant-p1-fill {
+  clip-path: polygon(0 0, 100% 0, max(0px, calc(100% - 11px)) 100%, 0 100%);
+}
 
+.hud-slant-p2-outer {
+  clip-path: polygon(0 0, 100% 0, calc(100% - 16px) 100%, 0 100%);
+}
+.hud-slant-p2-inner {
+  clip-path: polygon(0 0, 100% 0, calc(100% - 14px) 100%, 0 100%);
+}
+.hud-slant-p2-fill {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, min(100%, 11px) 100%);
+}
+
+.hud-energy-p1-outer {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 7px 100%);
+}
+.hud-energy-p1-inner {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 6px 100%);
+}
+.hud-energy-p1-fill {
+  clip-path: polygon(0 0, 100% 0, max(0px, calc(100% - 5px)) 100%, 0 100%);
+}
+
+.hud-energy-p2-outer {
+  clip-path: polygon(0 0, 100% 0, calc(100% - 7px) 100%, 0 100%);
+}
+.hud-energy-p2-inner {
+  clip-path: polygon(0 0, 100% 0, calc(100% - 6px) 100%, 0 100%);
+}
+.hud-energy-p2-fill {
+  clip-path: polygon(0 0, 100% 0, 100% 100%, min(100%, 5px) 100%);
+}
+
+.hud-hp-fill {
+  transition: background-color 280ms ease, filter 220ms ease;
+}
+.hud-hp-fill[data-hp-tier="green"] {
+  background-color: #22c55e;
+}
+.hud-hp-fill[data-hp-tier="yellow"] {
+  background-color: #eab308;
+}
+.hud-hp-fill[data-hp-tier="red"] {
+  background-color: #dc2626;
+}
+
+@keyframes hudCriticalPulse {
+  0%, 100% {
+    filter: brightness(1);
+  }
+  50% {
+    filter: brightness(1.32);
+  }
+}
+
+.hud-hp-fill[data-hp-critical="true"] {
+  animation: hudCriticalPulse 0.85s ease-in-out infinite;
+}
+
+@keyframes hudEnergyFullGlow {
+  0%, 100% {
+    filter: brightness(1) saturate(1.05);
+  }
+  50% {
+    filter: brightness(1.38) saturate(1.25);
+  }
+}
+
+.hud-energy-fill {
+  background-color: #06b6d4;
+  transition: width 120ms ease-out, filter 180ms ease, background-color 180ms ease;
+}
+.hud-energy-fill[data-energy-pulse="gain"] {
+  background-color: #67e8f9;
+  filter: brightness(1.25);
+}
+.hud-energy-fill[data-energy-pulse="spend"] {
+  background-color: #0891b2;
+  filter: brightness(0.92);
+}
+.hud-energy-fill[data-energy-full="true"] {
+  background-color: #22d3ee;
+  animation: hudEnergyFullGlow 1.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hud-hp-fill[data-hp-critical="true"],
+  .hud-energy-fill[data-energy-full="true"] {
+    animation: none;
+  }
+}

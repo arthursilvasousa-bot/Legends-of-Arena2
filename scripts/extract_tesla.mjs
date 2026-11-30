@@ -38,120 +38,294 @@ function getPx(buf, x, y) {
   return [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]];
 }
 
-// Flood-fill background removal for Sheet 1 (dark #0c0d0f..#181c28 studio backdrop)
+// Sheet 1 dark studio backdrop + dark-slate floor shadow puddles
 function isSheet1BgColor(r, g, b) {
   const maxc = Math.max(r, g, b);
   const minc = Math.min(r, g, b);
-  return maxc <= 34 && maxc - minc <= 18;
+  const sat = maxc - minc;
+  return (maxc <= 46 && sat <= 22) || (maxc <= 54 && sat <= 18 && r <= 44 && g <= 46);
 }
 
-function extractSheet1Box(box, opts = {}) {
-  const [x1, y1, x2, y2] = box;
-  const bw = x2 - x1 + 1;
+// Extract an entire row of Sheet 1 cleanly using 2D 8-connected components
+// (eliminates all horizontal divider bars, floor shadows, and overlapping limb clipping)
+function extractSheet1RowComponents(y1, y2, excludeFn = null) {
   const bh = y2 - y1 + 1;
-  const total = bw * bh;
-  const rgba = new Uint8ClampedArray(total * 4);
-  const fg = new Uint8Array(total);
+  const total = W * bh;
+  const rawRgba = new Uint8ClampedArray(total * 4);
   const bgMask = new Uint8Array(total);
-  const { exclude = null, dropOrphans = 'tiny' } = opts;
 
   for (let y = y1; y <= y2; y++) {
-    for (let x = x1; x <= x2; x++) {
-      if (exclude && exclude(x, y)) continue;
+    for (let x = 0; x < W; x++) {
+      if (excludeFn && excludeFn(x, y)) continue;
       const [r, g, b, a] = getPx(sheet1Buf, x, y);
-      const idx = (y - y1) * bw + (x - x1);
-      rgba[idx * 4] = r;
-      rgba[idx * 4 + 1] = g;
-      rgba[idx * 4 + 2] = b;
-      rgba[idx * 4 + 3] = a;
+      const idx = (y - y1) * W + x;
+      rawRgba[idx * 4] = r;
+      rawRgba[idx * 4 + 1] = g;
+      rawRgba[idx * 4 + 2] = b;
+      rawRgba[idx * 4 + 3] = a;
     }
   }
 
-  // BFS flood-fill from box border pixels matching dark backdrop
+  // BFS flood-fill from row border pixels matching dark studio backdrop / floor shadow
   const q = new Int32Array(total);
   let head = 0;
   let tail = 0;
   const trySeed = (lx, ly) => {
-    if (lx < 0 || ly < 0 || lx >= bw || ly >= bh) return;
-    const idx = ly * bw + lx;
+    if (lx < 0 || ly < 0 || lx >= W || ly >= bh) return;
+    const idx = ly * W + lx;
     if (bgMask[idx]) return;
     const i4 = idx * 4;
-    if (rgba[i4 + 3] === 0 || isSheet1BgColor(rgba[i4], rgba[i4 + 1], rgba[i4 + 2])) {
+    if (rawRgba[i4 + 3] === 0 || isSheet1BgColor(rawRgba[i4], rawRgba[i4 + 1], rawRgba[i4 + 2])) {
       bgMask[idx] = 1;
       q[tail++] = idx;
     }
   };
-  for (let lx = 0; lx < bw; lx++) {
+  for (let lx = 0; lx < W; lx++) {
     trySeed(lx, 0);
     trySeed(lx, bh - 1);
   }
   for (let ly = 0; ly < bh; ly++) {
     trySeed(0, ly);
-    trySeed(bw - 1, ly);
+    trySeed(W - 1, ly);
   }
   while (head < tail) {
     const cur = q[head++];
-    const cx = cur % bw;
-    const cy = (cur - cx) / bw;
-    const neighbors = [
+    const cx = cur % W;
+    const cy = (cur - cx) / W;
+    for (const [nx, ny] of [
       [cx - 1, cy],
       [cx + 1, cy],
       [cx, cy - 1],
       [cx, cy + 1],
-    ];
-    for (const [nx, ny] of neighbors) {
-      if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) continue;
-      const nIdx = ny * bw + nx;
+    ]) {
+      if (nx < 0 || ny < 0 || nx >= W || ny >= bh) continue;
+      const nIdx = ny * W + nx;
       if (bgMask[nIdx]) continue;
       const ni = nIdx * 4;
-      if (rgba[ni + 3] === 0 || isSheet1BgColor(rgba[ni], rgba[ni + 1], rgba[ni + 2])) {
+      if (rawRgba[ni + 3] === 0 || isSheet1BgColor(rawRgba[ni], rawRgba[ni + 1], rawRgba[ni + 2])) {
         bgMask[nIdx] = 1;
         q[tail++] = nIdx;
       }
     }
   }
 
-  // Clear background pixels & soften outer dark-cyan halo fringe touching background
+  // Also clear enclosed interior background pockets >= 14px (e.g., triangles between legs/arms)
+  // while leaving 1-3px dark armor outlines intact.
+  const pocketVis = new Uint8Array(total);
+  for (let idx = 0; idx < total; idx++) {
+    if (bgMask[idx] || pocketVis[idx]) continue;
+    const i4 = idx * 4;
+    if (!isSheet1BgColor(rawRgba[i4], rawRgba[i4 + 1], rawRgba[i4 + 2])) continue;
+    let ph = 0;
+    let pt = 0;
+    pocketVis[idx] = 1;
+    q[pt++] = idx;
+    const pocketPixels = [];
+    while (ph < pt) {
+      const cur = q[ph++];
+      pocketPixels.push(cur);
+      const cx = cur % W;
+      const cy = (cur - cx) / W;
+      for (const [nx, ny] of [
+        [cx - 1, cy],
+        [cx + 1, cy],
+        [cx, cy - 1],
+        [cx, cy + 1],
+      ]) {
+        if (nx < 0 || ny < 0 || nx >= W || ny >= bh) continue;
+        const nIdx = ny * W + nx;
+        if (bgMask[nIdx] || pocketVis[nIdx]) continue;
+        const ni = nIdx * 4;
+        if (isSheet1BgColor(rawRgba[ni], rawRgba[ni + 1], rawRgba[ni + 2])) {
+          pocketVis[nIdx] = 1;
+          q[pt++] = nIdx;
+        }
+      }
+    }
+    if (pocketPixels.length >= 14) {
+      for (const pIdx of pocketPixels) bgMask[pIdx] = 1;
+    }
+  }
+
+  // Decontaminate dark-indigo halo pixels touching bgMask & mark foreground
+  const fg = new Uint8Array(total);
   for (let idx = 0; idx < total; idx++) {
     const i4 = idx * 4;
     if (bgMask[idx]) {
-      rgba[i4] = 0;
-      rgba[i4 + 1] = 0;
-      rgba[i4 + 2] = 0;
-      rgba[i4 + 3] = 0;
+      rawRgba[i4] = 0;
+      rawRgba[i4 + 1] = 0;
+      rawRgba[i4 + 2] = 0;
+      rawRgba[i4 + 3] = 0;
       continue;
     }
-    const r = rgba[i4];
-    const g = rgba[i4 + 1];
-    const b = rgba[i4 + 2];
-    const cx = idx % bw;
-    const cy = (idx - cx) / bw;
+    const r = rawRgba[i4];
+    const g = rawRgba[i4 + 1];
+    const b = rawRgba[i4 + 2];
+    const cx = idx % W;
+    const cy = (idx - cx) / W;
     let touchesBg = false;
     for (let dy = -1; dy <= 1 && !touchesBg; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         const nx = cx + dx;
         const ny = cy + dy;
-        if (nx < 0 || ny < 0 || nx >= bw || ny >= bh || bgMask[ny * bw + nx]) {
+        if (nx < 0 || ny < 0 || nx >= W || ny >= bh || bgMask[ny * W + nx]) {
           touchesBg = true;
           break;
         }
       }
     }
-    if (touchesBg && Math.max(r, g, b) < 52 && b >= r) {
-      const lum = Math.max(r, g, b);
-      if (lum < 34) {
-        rgba[i4] = 0;
-        rgba[i4 + 1] = 0;
-        rgba[i4 + 2] = 0;
-        rgba[i4 + 3] = 0;
+    const maxc = Math.max(r, g, b);
+    if (touchesBg && maxc < 68 && b >= r) {
+      if (maxc <= 46) {
+        rawRgba[i4] = 0;
+        rawRgba[i4 + 1] = 0;
+        rawRgba[i4 + 2] = 0;
+        rawRgba[i4 + 3] = 0;
       } else {
-        rgba[i4 + 3] = Math.round(((lum - 34) / 18) * 210);
+        const t = (maxc - 46) / 22;
+        const na = Math.round(t * 225);
+        rawRgba[i4] = Math.min(255, Math.max(0, Math.round((r - 16) / Math.max(0.28, t))));
+        rawRgba[i4 + 1] = Math.min(255, Math.max(0, Math.round((g - 20) / Math.max(0.28, t))));
+        rawRgba[i4 + 2] = Math.min(255, Math.max(0, Math.round((b - 28) / Math.max(0.28, t))));
+        rawRgba[i4 + 3] = na;
       }
     }
-    if (rgba[i4 + 3] > 24) fg[idx] = 1;
+    if (rawRgba[i4 + 3] > 24) fg[idx] = 1;
   }
 
-  return cleanupOrphans({ bw, bh, rgba }, fg, dropOrphans);
+  // Group foreground pixels into 8-connected components (radius 2px bridges tiny anti-alias gaps)
+  const vis = new Uint8Array(total);
+  const comps = [];
+  for (let idx = 0; idx < total; idx++) {
+    if (!fg[idx] || vis[idx]) continue;
+    let ch = 0;
+    let ct = 0;
+    vis[idx] = 1;
+    q[ct++] = idx;
+    const pixels = [];
+    let minX = W;
+    let maxX = 0;
+    let minY = bh;
+    let maxY = 0;
+    while (ch < ct) {
+      const cur = q[ch++];
+      pixels.push(cur);
+      const cx = cur % W;
+      const cy = (cur - cx) / W;
+      if (cx < minX) minX = cx;
+      if (cx > maxX) maxX = cx;
+      if (cy < minY) minY = cy;
+      if (cy > maxY) maxY = cy;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= W || ny >= bh) continue;
+          const n = ny * W + nx;
+          if (fg[n] && !vis[n]) {
+            vis[n] = 1;
+            q[ct++] = n;
+          }
+        }
+      }
+    }
+    comps.push({
+      pixels,
+      count: pixels.length,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      cx: (minX + maxX) / 2,
+      cy: (minY + maxY) / 2,
+    });
+  }
+
+  const majors = comps.filter((c) => c.count >= 150).sort((a, b) => a.minX - b.minX);
+  const minors = comps.filter((c) => c.count >= 8 && c.count < 150);
+
+  // Attach small detached sparks within 14px of a major component box
+  for (const m of minors) {
+    let best = null;
+    let bestDist = 15;
+    for (const maj of majors) {
+      const dx = Math.max(0, maj.minX - m.maxX, m.minX - maj.maxX);
+      const dy = Math.max(0, maj.minY - m.maxY, m.minY - maj.maxY);
+      const d = Math.hypot(dx, dy);
+      if (d < bestDist) {
+        bestDist = d;
+        best = maj;
+      }
+    }
+    if (best) {
+      for (const p of m.pixels) best.pixels.push(p);
+      best.minX = Math.min(best.minX, m.minX);
+      best.maxX = Math.max(best.maxX, m.maxX);
+      best.minY = Math.min(best.minY, m.minY);
+      best.maxY = Math.max(best.maxY, m.maxY);
+    }
+  }
+
+  // Materialize each major component into a clean padded frame RGBA buffer
+  return majors.map((maj) => {
+    const pad = 2;
+    const fx1 = Math.max(0, maj.minX - pad);
+    const fy1 = Math.max(0, maj.minY - pad);
+    const fx2 = Math.min(W - 1, maj.maxX + pad);
+    const fy2 = Math.min(bh - 1, maj.maxY + pad);
+    const fw = fx2 - fx1 + 1;
+    const fh = fy2 - fy1 + 1;
+    const out = new Uint8ClampedArray(fw * fh * 4);
+    for (const idx of maj.pixels) {
+      const sx = idx % W;
+      const sy = (idx - sx) / W;
+      const di = ((sy - fy1) * fw + (sx - fx1)) * 4;
+      const si = idx * 4;
+      out[di] = rawRgba[si];
+      out[di + 1] = rawRgba[si + 1];
+      out[di + 2] = rawRgba[si + 2];
+      out[di + 3] = rawRgba[si + 3];
+    }
+    return { bw: fw, bh: fh, rgba: out, sheetY1: y1 + fy1, sheetY2: y1 + fy2 };
+  });
+}
+
+// Decontaminate low-alpha white-matte haze on Sheet 2 while preserving bright white plasma cores (a >= 175)
+function cleanWhiteMattePixel(r, g, b, a, isFx = false) {
+  const maxc = Math.max(r, g, b);
+  const minc = Math.min(r, g, b);
+  const sat = maxc - minc;
+
+  // Strip ONLY faint outer neutral-white haze from imperfectly removed white canvas (never solid white plasma cores!)
+  if (sat <= 20 && minc >= 218 && a < 165) {
+    return [0, 0, 0, 0];
+  }
+
+  // Gently un-matte semi-transparent edges without crushing cyan glow to black
+  if (a < 225 && a > 14) {
+    const af = a / 255;
+    if (b >= r + 12) {
+      const nb = Math.min(255, Math.max(b, Math.round(180 + 75 * af)));
+      const ng = Math.min(255, Math.max(g * 0.85, Math.round((g - (1 - af) * 140) / Math.max(0.35, af))));
+      const nr = Math.max(0, Math.min(255, Math.round((r - (1 - af) * 210) / Math.max(0.4, af))));
+      return [nr, ng, nb, a];
+    }
+    const nr = Math.max(0, Math.min(255, Math.round((r - (1 - af) * 210) / Math.max(0.35, af))));
+    const ng = Math.max(0, Math.min(255, Math.round((g - (1 - af) * 210) / Math.max(0.35, af))));
+    const nb = Math.max(0, Math.min(255, Math.round((b - (1 - af) * 210) / Math.max(0.35, af))));
+    return [nr, ng, nb, a];
+  }
+
+  // Keep cyan FX glow vibrant rather than milky white-blue
+  if (isFx && b >= r + 24 && minc >= 160 && a < 242) {
+    const nr = Math.max(0, Math.round(r * 0.65));
+    const ng = Math.min(255, Math.round(g * 0.96));
+    const nb = 255;
+    return [nr, ng, nb, a];
+  }
+
+  return [r, g, b, a];
 }
 
 function extractTransparentBox(buf, box, opts = {}) {
@@ -161,15 +335,39 @@ function extractTransparentBox(buf, box, opts = {}) {
   const total = bw * bh;
   const rgba = new Uint8ClampedArray(total * 4);
   const fg = new Uint8Array(total);
-  const { exclude = null, keepOnly = null, alphaTransform = null, dropOrphans = 'tiny' } = opts;
+  const {
+    exclude = null,
+    keepOnly = null,
+    alphaTransform = null,
+    dropOrphans = 'tiny',
+    stripFloorShadow = false,
+    unmatteWhite = false,
+    isFx = false,
+  } = opts;
 
   for (let y = y1; y <= y2; y++) {
     for (let x = x1; x <= x2; x++) {
       if (exclude && exclude(x, y)) continue;
-      const [r, g, b, a] = getPx(buf, x, y);
+      let [r, g, b, a] = getPx(buf, x, y);
       if (a <= 20) continue;
+
+      if (stripFloorShadow) {
+        const maxc = Math.max(r, g, b);
+        const minc = Math.min(r, g, b);
+        const sat = maxc - minc;
+        // Soft purple-gray floor shadow ellipses beneath Sheet 2 boots & bottom border artifacts
+        if (a <= 135 && sat <= 34 && maxc <= 135) continue;
+        if (y >= 994 && a < 210) continue;
+      }
+
       if (exclude && exclude(x, y, r, g, b, a)) continue;
       if (keepOnly && !keepOnly(x, y, r, g, b, a)) continue;
+
+      if (unmatteWhite) {
+        [r, g, b, a] = cleanWhiteMattePixel(r, g, b, a, isFx);
+        if (a <= 16) continue;
+      }
+
       const na = alphaTransform ? alphaTransform(x, y, r, g, b, a) : a;
       if (na <= 14) continue;
       const idx = (y - y1) * bw + (x - x1);
@@ -229,21 +427,12 @@ function cleanupOrphans(frame, fg, mode) {
   const maxCount = Math.max(0, ...comps.map((c) => c.count));
   for (const c of comps) {
     if (c.count === maxCount) continue;
-    if (mode === 'single') {
+    if (mode === 'single' || (mode === 'tiny' && c.count < 18)) {
       for (const idx of c.pixels) {
         rgba[idx * 4] = 0;
         rgba[idx * 4 + 1] = 0;
         rgba[idx * 4 + 2] = 0;
         rgba[idx * 4 + 3] = 0;
-      }
-    } else if (mode === 'tiny') {
-      if (c.count < 10) {
-        for (const idx of c.pixels) {
-          rgba[idx * 4] = 0;
-          rgba[idx * 4 + 1] = 0;
-          rgba[idx * 4 + 2] = 0;
-          rgba[idx * 4 + 3] = 0;
-        }
       }
     }
   }
@@ -306,25 +495,31 @@ function footBottomY(f) {
   return y2;
 }
 
+// Compute horizontal body center anchored on torso/armor rather than extended fists, kicks, or beams
 function bodyCenterX(f) {
   const { bw, rgba, x1, y1, x2, y2 } = f;
   const w = x2 - x1 + 1;
+  const h = y2 - y1 + 1;
+  const yStart = y1 + Math.floor(h * 0.14);
+  const yEnd = y1 + Math.floor(h * 0.86);
   const colWeights = new Array(w).fill(0);
   for (let x = x1; x <= x2; x++) {
     let cw = 0;
-    for (let y = y1; y <= y2; y++) {
+    for (let y = yStart; y <= yEnd; y++) {
       const idx = (y * bw + x) * 4;
       const r = rgba[idx];
+      const g = rgba[idx + 1];
       const b = rgba[idx + 2];
       const a = rgba[idx + 3];
-      if (a > 160) {
-        const isWarmBody = r > 120 && r >= b + 20;
-        cw += isWarmBody ? 2.2 : 0.6;
+      if (a > 165) {
+        const isWarmBody = r > 115 && r >= b + 20;
+        const isDarkSuit = r < 70 && g < 85 && b < 135;
+        cw += isWarmBody ? 3.0 : isDarkSuit ? 1.4 : 0.25;
       }
     }
     colWeights[x - x1] = cw;
   }
-  const win = Math.min(46, w);
+  const win = Math.min(44, w);
   let bestSum = -1;
   let bestStart = 0;
   let curSum = 0;
@@ -346,179 +541,59 @@ function bodyCenterX(f) {
 }
 
 // =========================================================================
-// POSE DEFINITIONS across Sheet 1, Guard Sheet, & Specials Sheet
+// EXTRACT ALL POSES CLEANLY
 // =========================================================================
-const POSES = {};
+const poseCache = {};
 
-// --- Sheet 1 Row 1: idle (4), walk_forward (6), walk_backward (6) ---
-const s1R1Idle = [
-  [22, 40, 112, 205],
-  [118, 40, 205, 205],
-  [206, 40, 302, 205],
-  [303, 40, 394, 205],
-];
-s1R1Idle.forEach((box, i) => (POSES[`idle_${i}`] = { src: 's1', box }));
+function registerPose(name, rawFrame, opts = {}) {
+  const f = tightBoundsFromRgba(rawFrame, 24);
+  let fy = footBottomY(f);
+  // Keep airborne mid-stride run frame (run_f_1) aligned to sheet floor baseline so upper body doesn't dip 19px
+  if (opts.sheetFootBaselineY !== undefined && f.sheetY1 !== undefined) {
+    const currentSheetFoot = f.sheetY1 + fy;
+    const lift = opts.sheetFootBaselineY - currentSheetFoot;
+    if (lift > 6) {
+      fy = fy + lift;
+    }
+  }
+  const bcx = bodyCenterX(f);
+  poseCache[name] = {
+    ...f,
+    footY: fy,
+    bodyCenterX: bcx,
+    leftReach: bcx - f.x1,
+    rightReach: f.x2 - bcx,
+  };
+}
 
-const s1R1WalkF = [
-  [462, 40, 553, 205],
-  [554, 40, 643, 205],
-  [645, 40, 731, 205],
-  [733, 40, 833, 205],
-  [834, 40, 910, 205],
-  [910, 40, 1020, 205],
-];
-s1R1WalkF.forEach((box, i) => (POSES[`walk_f_${i}`] = { src: 's1', box }));
+// --- Sheet 1 via Row-Level 2D Connected Components ---
+const r1Comps = extractSheet1RowComponents(40, 206);
+if (r1Comps.length !== 16) throw new Error(`Expected 16 comps in Sheet1 Row1, got ${r1Comps.length}`);
+for (let i = 0; i < 4; i++) registerPose(`idle_${i}`, r1Comps[i]);
+for (let i = 0; i < 6; i++) registerPose(`walk_f_${i}`, r1Comps[4 + i]);
+for (let i = 0; i < 6; i++) registerPose(`walk_b_${i}`, r1Comps[10 + i]);
 
-const s1R1WalkB = [
-  [1056, 40, 1138, 205],
-  [1142, 40, 1218, 205],
-  [1220, 40, 1296, 205],
-  [1298, 40, 1378, 205],
-  [1380, 40, 1447, 205],
-  [1448, 40, 1528, 205],
-];
-s1R1WalkB.forEach((box, i) => (POSES[`walk_b_${i}`] = { src: 's1', box }));
+const r2Comps = extractSheet1RowComponents(215, 392, (x, y) => y <= 243 && x < 1280);
+if (r2Comps.length !== 17) throw new Error(`Expected 17 comps in Sheet1 Row2, got ${r2Comps.length}`);
+for (let i = 0; i < 7; i++) registerPose(`run_f_${i}`, r2Comps[i], { sheetFootBaselineY: 385 });
+for (let i = 0; i < 5; i++) registerPose(`run_b_${i}`, r2Comps[7 + i]);
+for (let i = 0; i < 5; i++) registerPose(`jump_${i}`, r2Comps[12 + i]);
 
-// --- Sheet 1 Row 2: run_forward (7) with exact knee/toe overlap split, run_backward (5), jump (5) ---
-POSES.run_f_0 = {
-  src: 's1',
-  box: [8, 243, 108, 393],
-  dropOrphans: 'tiny',
-  exclude: (x, y) => x >= 94 && y >= 344,
-};
-POSES.run_f_1 = {
-  src: 's1',
-  box: [94, 243, 214, 393],
-  dropOrphans: 'tiny',
-  exclude: (x, y) => (x <= 108 && y <= 343) || (x >= 198 && y >= 344),
-};
-POSES.run_f_2 = {
-  src: 's1',
-  box: [198, 243, 313, 393],
-  dropOrphans: 'tiny',
-  exclude: (x, y) => (x <= 214 && y <= 343) || (x >= 288 && y >= 344),
-};
-POSES.run_f_3 = {
-  src: 's1',
-  box: [288, 243, 412, 393],
-  dropOrphans: 'tiny',
-  exclude: (x, y) => (x <= 312 && y <= 343) || (x >= 395 && y >= 344),
-};
-POSES.run_f_4 = {
-  src: 's1',
-  box: [395, 243, 509, 393],
-  dropOrphans: 'tiny',
-  exclude: (x, y) => (x <= 412 && y <= 343) || (x >= 488 && y >= 344),
-};
-POSES.run_f_5 = {
-  src: 's1',
-  box: [488, 243, 598, 393],
-  dropOrphans: 'tiny',
-  exclude: (x, y) => (x <= 509 && y <= 343) || (x >= 582 && y >= 344),
-};
-POSES.run_f_6 = {
-  src: 's1',
-  box: [582, 243, 694, 393],
-  dropOrphans: 'tiny',
-  exclude: (x, y) => x <= 598 && y <= 343,
-};
+const r3Comps = extractSheet1RowComponents(412, 557, (x, y) => y <= 430 && x < 1310);
+if (r3Comps.length !== 16) throw new Error(`Expected 16 comps in Sheet1 Row3, got ${r3Comps.length}`);
+for (let i = 0; i < 4; i++) registerPose(`jab_${i}`, r3Comps[i]);
+for (let i = 0; i < 4; i++) registerPose(`hpunch_${i}`, r3Comps[4 + i]);
+for (let i = 0; i < 4; i++) registerPose(`fkick_${i}`, r3Comps[8 + i]);
+for (let i = 0; i < 4; i++) registerPose(`hkick_${i}`, r3Comps[12 + i]);
 
-const s1R2RunB = [
-  [702, 243, 795, 393],
-  [796, 243, 867, 393],
-  [868, 243, 938, 393],
-  [938, 243, 1008, 393],
-  [1008, 243, 1078, 393],
-];
-s1R2RunB.forEach((box, i) => (POSES[`run_b_${i}`] = { src: 's1', box, dropOrphans: 'tiny' }));
+const r4Comps = extractSheet1RowComponents(586, 736, (x, y) => y <= 595 && x < 1418);
+if (r4Comps.length !== 14) throw new Error(`Expected 14 comps in Sheet1 Row4, got ${r4Comps.length}`);
+for (let i = 0; i < 4; i++) registerPose(`block_${i}`, r4Comps[i]);
+for (let i = 0; i < 3; i++) registerPose(`lblock_${i}`, r4Comps[4 + i]);
+for (let i = 0; i < 3; i++) registerPose(`crouch_${i}`, r4Comps[7 + i]);
+for (let i = 0; i < 4; i++) registerPose(`victory_${i}`, r4Comps[10 + i]);
 
-// Note jump_2 reaches up to y=216!
-const s1R2Jump = [
-  [1080, 243, 1182, 393],
-  [1182, 234, 1272, 370],
-  [1272, 216, 1364, 345],
-  [1360, 243, 1442, 393],
-  [1445, 243, 1528, 393],
-];
-s1R2Jump.forEach((box, i) => (POSES[`jump_${i}`] = { src: 's1', box, dropOrphans: 'tiny' }));
-
-// --- Sheet 1 Row 3 (y1=428 skips blue header underline cleanly, hkick_2/3 go higher to 412/410) ---
-POSES.jab_0 = { src: 's1', box: [8, 428, 98, 558] };
-POSES.jab_1 = { src: 's1', box: [100, 428, 195, 558] };
-POSES.jab_2 = {
-  src: 's1',
-  box: [198, 428, 273, 558],
-  exclude: (x, y) => x >= 267 && y >= 520,
-};
-POSES.jab_3 = {
-  src: 's1',
-  box: [267, 428, 384, 558],
-  exclude: (x, y) => x <= 274 && y <= 495,
-};
-
-POSES.hpunch_0 = { src: 's1', box: [386, 428, 485, 558] };
-POSES.hpunch_1 = {
-  src: 's1',
-  box: [486, 428, 570, 558],
-  exclude: (x, y) => x >= 564 && y >= 520,
-};
-POSES.hpunch_2 = {
-  src: 's1',
-  box: [564, 428, 659, 558],
-  exclude: (x, y) => (x <= 571 && y <= 495) || (x >= 650 && y >= 520),
-};
-POSES.hpunch_3 = {
-  src: 's1',
-  box: [648, 428, 742, 558],
-  exclude: (x, y) => x <= 660 && y <= 495,
-};
-
-const s1R3FKick = [
-  [758, 428, 848, 558],
-  [848, 428, 934, 558],
-  [935, 428, 1016, 558],
-  [1020, 428, 1132, 558],
-];
-s1R3FKick.forEach((box, i) => (POSES[`fkick_${i}`] = { src: 's1', box }));
-
-POSES.hkick_0 = { src: 's1', box: [1144, 428, 1225, 558] };
-POSES.hkick_1 = { src: 's1', box: [1225, 428, 1300, 558] };
-POSES.hkick_2 = { src: 's1', box: [1308, 412, 1411, 558] };
-POSES.hkick_3 = { src: 's1', box: [1412, 410, 1520, 558] };
-
-// --- Sheet 1 Row 4 (y1=597 skips header underline cleanly while keeping victory_0 raised hand at x<1094 & victory_3 at 588) ---
-const s1R4Block = [
-  [12, 597, 103, 738],
-  [111, 597, 196, 738],
-  [207, 597, 292, 738],
-  [300, 597, 388, 738],
-];
-s1R4Block.forEach((box, i) => (POSES[`block_${i}`] = { src: 's1', box }));
-
-const s1R4LowBlock = [
-  [420, 597, 523, 738],
-  [525, 597, 615, 738],
-  [619, 597, 722, 738],
-];
-s1R4LowBlock.forEach((box, i) => (POSES[`lblock_${i}`] = { src: 's1', box }));
-
-const s1R4Crouch = [
-  [745, 597, 842, 738],
-  [853, 597, 949, 738],
-  [958, 597, 1049, 738],
-];
-s1R4Crouch.forEach((box, i) => (POSES[`crouch_${i}`] = { src: 's1', box }));
-
-POSES.victory_0 = {
-  src: 's1',
-  box: [1065, 588, 1172, 738],
-  exclude: (x, y) => x >= 1094 && y <= 597,
-};
-POSES.victory_1 = { src: 's1', box: [1178, 597, 1262, 738] };
-POSES.victory_2 = { src: 's1', box: [1274, 597, 1378, 738] };
-POSES.victory_3 = { src: 's1', box: [1394, 588, 1516, 738] };
-
-// --- Guard Sheet (scaled to 0.385x so height matches ~164px standing sprite!) ---
+// --- Guard Sheet (scaled to 0.385x so height matches ~164px standing sprite) ---
 const guardBoxes = [
   [80, 28, 388, 458],
   [442, 28, 745, 458],
@@ -529,96 +604,74 @@ const guardBoxes = [
   [815, 540, 1121, 962],
   [1186, 534, 1492, 963],
 ];
-guardBoxes.forEach((box, i) => (POSES[`guard_${i}`] = { src: 'guard', box, scale: 0.385 }));
+guardBoxes.forEach((box, i) => {
+  const raw = extractTransparentBox(guardBuf, box, { dropOrphans: 'tiny' });
+  registerPose(`guard_${i}`, resizeFrameRgba(raw, 0.385));
+});
 
-// --- Sheet 3 (Specials) Character poses ---
-const sp1Char = [
-  [12, 44, 110, 208],
-  [115, 44, 212, 208],
-  [215, 44, 312, 208],
-  [313, 44, 395, 208],
-  [408, 44, 513, 208],
-  [514, 44, 619, 208],
-  [622, 44, 720, 208],
-];
-sp1Char.forEach((box, i) => (POSES[`sp1_${i}`] = { src: 'sp', box }));
-
-POSES.sp2_0 = { src: 'sp', box: [10, 266, 106, 426] };
-POSES.sp2_1 = { src: 'sp', box: [108, 266, 202, 426] };
-POSES.sp2_2 = { src: 'sp', box: [204, 266, 300, 426] };
-POSES.sp2_3 = { src: 'sp', box: [301, 266, 392, 426] };
-POSES.sp2_4 = { src: 'sp', box: [394, 256, 498, 426] };
-POSES.sp2_5 = { src: 'sp', box: [502, 256, 626, 426] };
-POSES.sp2_6 = { src: 'sp', box: [627, 264, 730, 426] };
-POSES.sp2_7 = { src: 'sp', box: [806, 264, 914, 426] };
-POSES.sp2_8 = {
-  src: 'sp',
-  box: [915, 252, 1094, 426],
-  alphaTransform: (x, y, r, g, b, a) => {
-    if (x > 1076) {
-      const t = Math.max(0, 1 - (x - 1076) / 18);
-      return Math.round(a * t);
-    }
-    return a;
+// --- Sheet 2 (Specials) Character poses (shadow-free, white-unmatted, zero cropped hair/hands) ---
+const SP_POSES = {
+  sp1_0: { box: [14, 36, 112, 206] },
+  sp1_1: { box: [117, 36, 212, 206] },
+  sp1_2: { box: [215, 36, 312, 206] },
+  sp1_3: { box: [313, 36, 400, 206] },
+  sp1_4: { box: [408, 36, 512, 206] },
+  sp1_5: { box: [515, 36, 619, 206] },
+  sp1_6: {
+    box: [622, 36, 762, 206],
+    alphaTransform: (x, y, r, g, b, a) => (x > 744 ? Math.round(a * Math.max(0, 1 - (x - 744) / 18)) : a),
   },
-};
 
-POSES.sp3_0 = { src: 'sp', box: [10, 482, 108, 642] };
-POSES.sp3_1 = { src: 'sp', box: [108, 482, 192, 642] };
-POSES.sp3_2 = {
-  src: 'sp',
-  box: [192, 482, 344, 642],
-  alphaTransform: (x, y, r, g, b, a) => {
-    if (x > 320) {
-      const t = Math.max(0, 1 - (x - 320) / 24);
-      return Math.round(a * t);
-    }
-    return a;
+  sp2_0: { box: [12, 248, 106, 420] },
+  sp2_1: { box: [108, 248, 202, 420] },
+  sp2_2: { box: [204, 248, 300, 420] },
+  sp2_3: { box: [302, 248, 391, 420] },
+  sp2_4: { box: [392, 248, 514, 420] },
+  sp2_5: {
+    box: [516, 248, 626, 420],
+    alphaTransform: (x, y, r, g, b, a) => (x > 610 ? Math.round(a * Math.max(0, 1 - (x - 610) / 16)) : a),
   },
+  sp2_6: {
+    box: [620, 248, 730, 420],
+    alphaTransform: (x, y, r, g, b, a) => (x < 635 ? Math.round(a * Math.max(0, (x - 620) / 15)) : a),
+  },
+  sp2_7: { box: [802, 248, 916, 420] },
+  sp2_8: {
+    box: [916, 248, 1118, 420],
+    alphaTransform: (x, y, r, g, b, a) => (x > 1086 ? Math.round(a * Math.max(0, 1 - (x - 1086) / 32)) : a),
+  },
+
+  sp3_0: { box: [12, 462, 107, 638] },
+  sp3_1: {
+    box: [108, 462, 200, 638],
+    exclude: (x, y) => x >= 198 && y >= 610,
+  },
+  sp3_2: {
+    box: [199, 462, 348, 638],
+    exclude: (x, y) => x <= 201 && y <= 595,
+    alphaTransform: (x, y, r, g, b, a) => (x > 322 ? Math.round(a * Math.max(0, 1 - (x - 322) / 26)) : a),
+  },
+
+  // Strict row boundaries keep sp4_0/sp4_1 completely isolated from row below (y=828+)
+  sp4_0: { box: [14, 678, 101, 815] },
+  sp4_1: { box: [103, 678, 199, 815] },
+  sp4_2: { box: [12, 827, 116, 994] },
+  sp4_3: { box: [123, 827, 220, 994] },
+  sp4_4: { box: [221, 827, 342, 994] },
+  // Clean unobstructed recovery standing pose (replaces the badge-sliced half-body crop)
+  sp4_end: { box: [14, 36, 112, 206] },
 };
 
-POSES.sp4_0 = { src: 'sp', box: [14, 698, 102, 845] };
-POSES.sp4_1 = { src: 'sp', box: [103, 698, 185, 845] };
-POSES.sp4_2 = { src: 'sp', box: [10, 846, 114, 998] };
-POSES.sp4_3 = { src: 'sp', box: [118, 846, 224, 998] };
-POSES.sp4_4 = { src: 'sp', box: [224, 846, 334, 998] };
-POSES.sp4_end = {
-  src: 'sp',
-  box: [1372, 846, 1448, 998],
-  exclude: (x, y) => x >= 1422 && y <= 965,
-};
-
-// =========================================================================
-// EXTRACT & CACHE ALL POSES
-// =========================================================================
-const poseCache = {};
-for (const [name, cfg] of Object.entries(POSES)) {
-  let raw;
-  const dropMode = cfg.dropOrphans || 'tiny';
-  if (cfg.src === 's1') {
-    raw = extractSheet1Box(cfg.box, { exclude: cfg.exclude, dropOrphans: dropMode });
-  } else if (cfg.src === 'guard') {
-    raw = extractTransparentBox(guardBuf, cfg.box, { exclude: cfg.exclude, dropOrphans: 'tiny' });
-    if (cfg.scale) {
-      raw = resizeFrameRgba(raw, cfg.scale);
-    }
-  } else {
-    raw = extractTransparentBox(specialsBuf, cfg.box, {
-      exclude: cfg.exclude,
-      alphaTransform: cfg.alphaTransform || null,
-      dropOrphans: dropMode,
-    });
-  }
-  const f = tightBoundsFromRgba(raw, 24);
-  const fy = footBottomY(f);
-  const bcx = bodyCenterX(f);
-  poseCache[name] = {
-    ...f,
-    footY: fy,
-    bodyCenterX: bcx,
-    leftReach: bcx - f.x1,
-    rightReach: f.x2 - bcx,
-  };
+for (const [name, cfg] of Object.entries(SP_POSES)) {
+  const raw = extractTransparentBox(specialsBuf, cfg.box, {
+    exclude: cfg.exclude,
+    alphaTransform: cfg.alphaTransform || null,
+    dropOrphans: 'tiny',
+    stripFloorShadow: true,
+    unmatteWhite: true,
+    isFx: false,
+  });
+  registerPose(name, raw);
 }
 
 // =========================================================================
@@ -683,8 +736,8 @@ for (const [seqName, seq] of Object.entries(SEQUENCES)) {
 
   const maxAboveFoot = Math.max(...frames.map((f) => f.footY - f.y1));
   const maxBelowFoot = Math.max(...frames.map((f) => f.y2 - f.footY));
-  const frameH = Math.ceil((maxAboveFoot + maxBelowFoot + 6) / 2) * 2;
-  const anchorY = frameH - 3 - maxBelowFoot;
+  const frameH = Math.ceil((maxAboveFoot + Math.max(0, maxBelowFoot) + 6) / 2) * 2;
+  const anchorY = frameH - 3 - Math.max(0, maxBelowFoot);
 
   const stripW = frameW * frames.length;
   const stripH = frameH;
@@ -732,10 +785,9 @@ for (const [seqName, seq] of Object.entries(SEQUENCES)) {
 }
 
 // =========================================================================
-// CLEAN PROCEDURAL & EXTRACTED FX HELPERS (NO DUMMY SILHOUETTES OR HARD CUTS)
+// CLEAN FX HELPERS (NO DUMMY SILHOUETTES, NO WHITE CHALK HALOS, NO HARD CUTS)
 // =========================================================================
 function isDummyOrNavyShadow(r, g, b) {
-  // Dark silhouette navy/black or dull grey-blue silhouette outline
   const maxc = Math.max(r, g, b);
   const sat = maxc - Math.min(r, g, b);
   if (r < 95 && g < 135 && b < 225) return true;
@@ -743,64 +795,206 @@ function isDummyOrNavyShadow(r, g, b) {
   return false;
 }
 
+// Remove connected dark-navy dummy silhouette inside a box + dilate by `dilateR`
+// while preserving warm orange/yellow electric shock sparks.
+function stripDummySilhouette(frame, opts = {}) {
+  const { bw, bh, rgba } = frame;
+  const {
+    innerX1 = 0,
+    innerX2 = bw - 1,
+    innerY1 = 0,
+    innerY2 = bh - 1,
+    dilateR = 7,
+    preserveWarmZaps = true,
+  } = opts;
+  const total = bw * bh;
+  const darkCore = new Uint8Array(total);
+  const warmZap = new Uint8Array(total);
+
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const idx = y * bw + x;
+      const i4 = idx * 4;
+      const r = rgba[i4];
+      const g = rgba[i4 + 1];
+      const b = rgba[i4 + 2];
+      const a = rgba[i4 + 3];
+      if (a <= 14) continue;
+      if (preserveWarmZaps && r > 155 && r - b >= 24 && r >= g) {
+        warmZap[idx] = 1;
+      }
+      if (x >= innerX1 && x <= innerX2 && y >= innerY1 && y <= innerY2) {
+        if (r < 72 && g < 110 && b < 175) {
+          darkCore[idx] = 1;
+        }
+      }
+    }
+  }
+
+  // Keep only dark components >= 120px (actual dummy body, not thin anti-aliased blue edge specks)
+  const vis = new Uint8Array(total);
+  const q = new Int32Array(total);
+  const dummyMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (!darkCore[i] || vis[i]) continue;
+    let h = 0;
+    let t = 0;
+    vis[i] = 1;
+    q[t++] = i;
+    const pixels = [];
+    while (h < t) {
+      const cur = q[h++];
+      pixels.push(cur);
+      const cx = cur % bw;
+      const cy = (cur - cx) / bw;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          const ny = cy + dy;
+          if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) continue;
+          const n = ny * bw + nx;
+          if (darkCore[n] && !vis[n]) {
+            vis[n] = 1;
+            q[t++] = n;
+          }
+        }
+      }
+    }
+    if (pixels.length >= 120) {
+      for (const p of pixels) dummyMask[p] = 1;
+    }
+  }
+
+  // Expand warmZap slightly so bright yellow-white cores of orange sparks stay intact
+  const protectedWarm = new Uint8Array(total);
+  if (preserveWarmZaps) {
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        const idx = y * bw + x;
+        if (!warmZap[idx]) continue;
+        for (let dy = -3; dy <= 3; dy++) {
+          for (let dx = -3; dx <= 3; dx++) {
+            const nx = x + dx;
+            const ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) continue;
+            const n = ny * bw + nx;
+            const ni = n * 4;
+            const r = rgba[ni];
+            const g = rgba[ni + 1];
+            const b = rgba[ni + 2];
+            if (r > 165 && g > 110 && r >= b) {
+              protectedWarm[n] = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Dilate dummyMask by dilateR to wipe out the dummy's dark-blue/white outline rim
+  // (plus clear any deep-blue dummy aura r<55 && g<135 && b>145 within dilateR+4 inside inner zone)
+  const auraR = dilateR + 4;
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const idx = y * bw + x;
+      if (protectedWarm[idx]) continue;
+      let minDistSq = 999999;
+      for (let dy = -auraR; dy <= auraR; dy++) {
+        for (let dx = -auraR; dx <= auraR; dx++) {
+          const d2 = dx * dx + dy * dy;
+          if (d2 > auraR * auraR || d2 >= minDistSq) continue;
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx >= 0 && ny >= 0 && nx < bw && ny < bh && dummyMask[ny * bw + nx]) {
+            minDistSq = d2;
+          }
+        }
+      }
+      const i4 = idx * 4;
+      if (minDistSq <= dilateR * dilateR) {
+        rgba[i4] = 0;
+        rgba[i4 + 1] = 0;
+        rgba[i4 + 2] = 0;
+        rgba[i4 + 3] = 0;
+      } else if (minDistSq <= auraR * auraR && x >= innerX1 && x <= innerX2 && y >= innerY1 && y <= innerY2) {
+        const r = rgba[i4];
+        const g = rgba[i4 + 1];
+        const b = rgba[i4 + 2];
+        // Wipe remaining deep-blue silhouette aura edge inside cage/impact without touching bright cyan cage bars
+        if (r < 65 && g < 145 && b > 120) {
+          rgba[i4] = 0;
+          rgba[i4 + 1] = 0;
+          rgba[i4 + 2] = 0;
+          rgba[i4 + 3] = 0;
+        }
+      }
+    }
+  }
+  return frame;
+}
+
 const FX_SPECS = {
-  // SP1: 4-frame electric ball projectile strip (orb 4 trimmed before starburst)
+  // SP1: 4-frame electric ball projectile strip (each orb isolated cleanly with intact white-hot cores)
   tesla_special1_projectile: {
     fps: 15,
     boxes: [
-      [760, 70, 854, 180],
-      [856, 70, 970, 180],
-      [971, 70, 1094, 180],
-      [1095, 54, 1246, 200],
+      [764, 50, 855, 198],
+      [856, 50, 970, 198],
+      [971, 50, 1094, 198],
+      [1095, 42, 1246, 204],
     ],
     dropOrphans: false,
+    alphaTransform: (x, y, r, g, b, a) => {
+      let fade = 1;
+      if (x < 774) fade *= Math.max(0, (x - 764) / 10);
+      if (x > 1232) fade *= Math.max(0, (1246 - x) / 14);
+      return Math.round(a * fade);
+    },
   },
-  // SP1: Pure electric starburst impact (dummy silhouette 100% cleared & filled with bright cyan-white starburst!)
+  // SP1: Pure electric starburst impact (dummy & flat disc completely cleared, crisp multi-spike plasma starburst)
   tesla_special1_impact: {
     fps: 15,
-    boxes: [[1248, 44, 1442, 204]],
-    dropOrphans: 'tiny',
+    boxes: [[1248, 38, 1442, 204]],
+    dropOrphans: false,
     alphaTransform: (x, y, r, g, b, a) => {
-      const dx = (x - 1356) / 52;
-      const dy = (y - 134) / 64;
-      const d = Math.hypot(dx, dy);
-      if (d < 0.85) return 0;
-      if (d < 1.15) {
-        const t = (d - 0.85) / 0.3;
-        if (r < 120 && g < 185) return 0;
-        return Math.round(a * t * t);
-      }
-      if (r < 85 && g < 145) return 0;
-      let edgeFade = 1;
-      if (y < 54) edgeFade *= Math.max(0, (y - 44) / 10);
-      if (y > 194) edgeFade *= Math.max(0, (204 - y) / 10);
-      if (x > 1426) edgeFade *= Math.max(0, (1442 - x) / 16);
-      return Math.round(a * edgeFade);
+      // Fade out inner flat pale disc/dummy zone (radius < 62px around dummy center 1352, 126)
+      // while preserving outer radiating lightning arcs
+      const dInner = Math.hypot((x - 1352) / 58, (y - 126) / 60);
+      if (dInner < 0.84) return 0;
+      let fade = dInner < 1.05 ? Math.max(0, (dInner - 0.84) / 0.21) : 1;
+      if (x < 1262) fade *= Math.max(0, (x - 1248) / 14);
+      if (x > 1424) fade *= Math.max(0, (1442 - x) / 18);
+      if (y < 50) fade *= Math.max(0, (y - 38) / 12);
+      if (y > 192) fade *= Math.max(0, (204 - y) / 12);
+      return Math.round(a * fade);
     },
     postProcess: (frame) => {
-      const cx = frame.bw * 0.56;
+      const cx = frame.bw * 0.52;
       const cy = frame.bh * 0.52;
       for (let ly = 0; ly < frame.bh; ly++) {
         for (let lx = 0; lx < frame.bw; lx++) {
           const rx = lx - cx;
           const ry = ly - cy;
-          const d = Math.hypot(rx / 72, ry / 74);
+          const d = Math.hypot(rx / 76, ry / 74);
           if (d >= 1) continue;
           const angle = Math.atan2(ry, rx);
-          const spike = Math.pow(Math.abs(Math.cos(angle * 4)) * 0.5 + Math.abs(Math.sin(angle * 7 + 0.5)) * 0.5, 2.2);
-          const radial = Math.max(0, 1 - d) * (0.68 + 0.52 * spike);
-          const glow = Math.min(1, Math.pow(radial, 1.3));
+          const spike =
+            Math.pow(Math.abs(Math.cos(angle * 4)), 3.2) * 0.65 +
+            Math.pow(Math.abs(Math.sin(angle * 7 + 0.35)), 4.0) * 0.55;
+          const ring = Math.exp(-Math.pow((d - 0.42) / 0.08, 2)) * 0.55;
+          const radial = Math.max(0, 1 - d) * (0.42 + 0.78 * spike) + ring;
+          const glow = Math.min(1, Math.pow(radial, 1.15));
           const i = (ly * frame.bw + lx) * 4;
-          const addA = Math.round(glow * 245);
+          const addA = Math.round(glow * 250);
           const oldA = frame.rgba[i + 3];
-          if (addA <= 8 && oldA <= 8) continue;
+          if (addA <= 6 && oldA <= 6) continue;
           const na = Math.min(255, Math.max(oldA, addA));
-          const core = Math.max(0, 1 - d * 1.9);
-          // Keep RGB saturated bright cyan/white so edge fade never turns grey/muddy
-          const cr = Math.min(255, Math.round(90 + 165 * core));
-          const cg = Math.min(255, Math.round(215 + 40 * core));
+          const core = Math.max(0, 1 - d * 2.1) + spike * 0.25;
+          const cr = Math.min(255, Math.round(65 + 190 * Math.min(1, core)));
+          const cg = Math.min(255, Math.round(205 + 50 * Math.min(1, core)));
           const cb = 255;
-          if (oldA > 40) {
+          if (oldA > 45) {
             frame.rgba[i] = Math.max(frame.rgba[i], cr);
             frame.rgba[i + 1] = Math.max(frame.rgba[i + 1], cg);
             frame.rgba[i + 2] = Math.max(frame.rgba[i + 2], cb);
@@ -814,98 +1008,136 @@ const FX_SPECS = {
       }
     },
   },
-  // SP2: Electric punch shockwave burst (without fist or dummy, smoothly feathered edges)
+  // SP2: Electric punch shockwave burst (feathered, dummy-free, floor-shadow-free)
   tesla_special2_knockback: {
     fps: 18,
-    boxes: [[1088, 254, 1345, 426]],
+    boxes: [[1088, 248, 1345, 417]],
     dropOrphans: false,
     alphaTransform: (x, y, r, g, b, a) => {
-      if (x >= 1285 && isDummyOrNavyShadow(r, g, b)) return 0;
+      if (x >= 1270 && isDummyOrNavyShadow(r, g, b)) return 0;
       if (r < 45 && g < 80 && b < 170) return 0;
       let fade = 1;
-      if (x < 1106) fade *= Math.max(0, (x - 1088) / 18);
+      if (x < 1108) fade *= Math.max(0, (x - 1088) / 20);
       if (x > 1315) fade *= Math.max(0, (1345 - x) / 30);
-      if (y < 270) fade *= Math.max(0, (y - 254) / 16);
-      if (y > 410) fade *= Math.max(0, (426 - y) / 16);
+      if (y < 264) fade *= Math.max(0, (y - 248) / 16);
+      if (y > 403) fade *= Math.max(0, (417 - y) / 14);
       return Math.round(a * fade);
     },
   },
-  // SP3: Continuous electric beam (feathered top/bottom/sides so no flat cut lines)
+  // SP3: Continuous electric beam (full upper/lower lightning branches centered on beam core y=546)
   tesla_special3_beam: {
     fps: 15,
-    boxes: [[332, 484, 978, 642]],
+    boxes: [[332, 462, 978, 630]],
     dropOrphans: false,
     alphaTransform: (x, y, r, g, b, a) => {
       let fade = 1;
-      if (y < 496) fade *= Math.max(0, (y - 484) / 12);
-      if (y > 630) fade *= Math.max(0, (642 - y) / 12);
+      if (y < 474) fade *= Math.max(0, (y - 462) / 12);
+      if (y > 618) fade *= Math.max(0, (630 - y) / 12);
       if (x < 344) fade *= Math.max(0, (x - 332) / 12);
       if (x > 966) fade *= Math.max(0, (978 - x) / 12);
       return Math.round(a * fade);
     },
   },
-  // SP3: Radial electric reflection starburst (clean glowing spark from beam muzzle, not cropped arrow)
+  // SP3: Crisp electric deflection starburst flare
   tesla_special3_reflection: {
     fps: 15,
-    boxes: [[274, 514, 356, 610]],
+    boxes: [[282, 504, 366, 588]],
     dropOrphans: false,
     alphaTransform: (x, y, r, g, b, a) => {
-      const d = Math.hypot((x - 315) / 40, (y - 562) / 46);
+      const d = Math.hypot((x - 324) / 40, (y - 546) / 40);
       if (d >= 1) return 0;
-      const fade = Math.pow(1 - d, 0.85);
-      return Math.round(a * fade);
+      return Math.round(a * Math.pow(1 - d, 0.8));
+    },
+    postProcess: (frame) => {
+      const cx = frame.bw * 0.5;
+      const cy = frame.bh * 0.5;
+      for (let ly = 0; ly < frame.bh; ly++) {
+        for (let lx = 0; lx < frame.bw; lx++) {
+          const rx = lx - cx;
+          const ry = ly - cy;
+          const d = Math.hypot(rx / 36, ry / 36);
+          if (d >= 1) continue;
+          const angle = Math.atan2(ry, rx);
+          const spike = Math.pow(Math.abs(Math.cos(angle * 4)), 4.0) * 0.65 + Math.pow(Math.abs(Math.sin(angle * 4)), 5.0) * 0.45;
+          const glow = Math.min(1, Math.max(0, 1 - d) * (0.35 + spike));
+          const i = (ly * frame.bw + lx) * 4;
+          const addA = Math.round(glow * 240);
+          const oldA = frame.rgba[i + 3];
+          if (addA <= 8 && oldA <= 8) continue;
+          const core = Math.max(0, 1 - d * 2.0);
+          frame.rgba[i] = Math.max(frame.rgba[i], Math.min(255, Math.round(80 + 175 * core)));
+          frame.rgba[i + 1] = Math.max(frame.rgba[i + 1], Math.min(255, Math.round(215 + 40 * core)));
+          frame.rgba[i + 2] = 255;
+          frame.rgba[i + 3] = Math.min(255, Math.max(oldA, addA));
+        }
+      }
     },
   },
-  // SP4: 5-frame hollow electric cage (100% dummy-free interior, pure electric cage + orange shock sparks!)
+  // SP4: 5-frame hollow electric cage (100% dummy-free interior + intact top/bottom arcs + crisp warm zap sparks)
   tesla_special4_cage: {
     fps: 15,
     boxes: [
-      [344, 846, 576, 998],
-      [584, 846, 754, 998],
-      [760, 846, 970, 998],
-      [974, 846, 1188, 998],
-      [1190, 846, 1370, 998],
+      [344, 828, 578, 994],
+      [580, 828, 754, 994],
+      [760, 828, 972, 994],
+      [973, 828, 1189, 994],
+      [1190, 828, 1371, 994],
     ],
     dropOrphans: false,
     alphaTransform: (x, y, r, g, b, a) => {
-      // Interior boxes [xMin, xMax, yMin, yMax] inside the cage bars where the dummy was drawn
-      const interiors = [
-        [344, 576, 405, 514, 874, 972],
-        [584, 754, 626, 718, 874, 970],
-        [760, 970, 814, 922, 874, 972],
-        [974, 1188, 1024, 1138, 874, 972],
-        [1190, 1370, 1226, 1334, 874, 972],
-      ];
       let edgeFade = 1;
-      if (y < 854) edgeFade *= Math.max(0, (y - 846) / 8);
-      if (y > 990) edgeFade *= Math.max(0, (998 - y) / 8);
-
-      for (const [bx1, bx2, ix1, ix2, iy1, iy2] of interiors) {
-        if (x >= bx1 && x <= bx2) {
-          if (x >= ix1 && x <= ix2 && y >= iy1 && y <= iy2) {
-            // Preserve crisp warm orange/yellow shock sparks ONLY (strip white/grey dummy outlines)
-            const isWarmZap = r > 175 && r - b >= 24 && r >= g;
-            if (isWarmZap) return Math.round(a * edgeFade);
-            return 0;
-          }
-          break;
-        }
-      }
-      if (r < 60 && g < 110) return 0;
+      if (y < 836) edgeFade *= Math.max(0, (y - 828) / 8);
+      if (y > 986) edgeFade *= Math.max(0, (994 - y) / 8);
       return Math.round(a * edgeFade);
     },
+    postProcess: (frame) => {
+      // Remove dark dummy silhouette AND its entire royal-blue outline inside the cage interior
+      stripDummySilhouette(frame, {
+        innerX1: Math.round(frame.bw * 0.23),
+        innerX2: Math.round(frame.bw * 0.77),
+        innerY1: 30,
+        innerY2: frame.bh - 12,
+        dilateR: 11,
+        preserveWarmZaps: true,
+      });
+    },
   },
-  // SP4: Pure orange/white electric shock zap spark (no grey dummy pixels!)
+  // SP4: Crisp golden-orange electric shock spark with white-hot core (no dummy pixels)
   tesla_special4_electric_damage: {
     fps: 15,
-    boxes: [[1064, 924, 1110, 968]],
+    boxes: [[1064, 922, 1112, 970]],
     dropOrphans: false,
     alphaTransform: (x, y, r, g, b, a) => {
-      const isWarmZap = r > 170 && r > b + 20;
-      if (!isWarmZap) return 0;
-      const d = Math.hypot((x - 1087) / 21, (y - 946) / 20);
+      const isWarm = r > 140 && r > b + 16;
+      const isBrightCore = r > 205 && g > 165 && r >= b + 6;
+      if (!isWarm && !isBrightCore) return 0;
+      const d = Math.hypot((x - 1088) / 22, (y - 946) / 22);
       if (d >= 1) return 0;
-      return Math.round(a * Math.max(0, 1 - d * 0.3));
+      return Math.round(a * Math.max(0, 1 - d * 0.2));
+    },
+    postProcess: (frame) => {
+      const cx = frame.bw * 0.5;
+      const cy = frame.bh * 0.5;
+      for (let ly = 0; ly < frame.bh; ly++) {
+        for (let lx = 0; lx < frame.bw; lx++) {
+          const rx = lx - cx;
+          const ry = ly - cy;
+          const d = Math.hypot(rx / 22, ry / 22);
+          if (d >= 1) continue;
+          const angle = Math.atan2(ry, rx);
+          const spike = Math.pow(Math.abs(Math.cos(angle * 3 + 0.4)), 4.0) * 0.7 + Math.pow(Math.abs(Math.sin(angle * 5)), 5.0) * 0.5;
+          const glow = Math.min(1, Math.max(0, 1 - d) * (0.45 + spike));
+          const i = (ly * frame.bw + lx) * 4;
+          const addA = Math.round(glow * 245);
+          const oldA = frame.rgba[i + 3];
+          if (addA <= 10 && oldA <= 10) continue;
+          const core = Math.max(0, 1 - d * 2.0);
+          frame.rgba[i] = 255;
+          frame.rgba[i + 1] = Math.max(frame.rgba[i + 1], Math.min(255, Math.round(165 + 90 * core)));
+          frame.rgba[i + 2] = Math.max(frame.rgba[i + 2], Math.min(255, Math.round(40 + 195 * core)));
+          frame.rgba[i + 3] = Math.min(255, Math.max(oldA, addA));
+        }
+      }
     },
   },
 };
@@ -917,6 +1149,9 @@ for (const [fxName, spec] of Object.entries(FX_SPECS)) {
       exclude: spec.exclude || null,
       alphaTransform: spec.alphaTransform || null,
       dropOrphans: spec.dropOrphans ?? false,
+      stripFloorShadow: true,
+      unmatteWhite: true,
+      isFx: true,
     });
     if (spec.postProcess) spec.postProcess(raw);
     return tightBoundsFromRgba(raw, 20);

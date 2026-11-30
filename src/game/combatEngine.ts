@@ -2176,7 +2176,7 @@ function updateFighter(
 
   // Smooth ghost HP bar catch-up
   if (f.ghostHp > f.hp) {
-    f.ghostHp = Math.max(f.hp, f.ghostHp - 260 * dt);
+    f.ghostHp = Math.max(f.hp, f.ghostHp - 360 * dt);
   } else {
     f.ghostHp = f.hp;
   }

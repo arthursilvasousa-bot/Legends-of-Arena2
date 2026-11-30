@@ -13,7 +13,7 @@ export {
   getNavigationContextMode,
 } from './navigationRuntime';
 export { useNavigationSurface } from './useNavigationSurface';
-export { installNavigationHostLoop } from './navigationHostLoop';
+export { installNavigationHostLoop, setGamepadNavigationSuspended } from './navigationHostLoop';
 export { tickDirectionRepeat, createDirectionRepeatState } from './directionRepeat';
 export { NAV_LOGICAL_FOCUS_RING, navFocusClass } from './navFocusStyles';
 export { gridExitFocus, layoutGridIndex } from './spatialNavigation';

@@ -7,11 +7,18 @@ export interface MobileHostPanelProps {
   router: CombatInputRouter | null;
   combatPaused: boolean;
   compact?: boolean;
+  onControllerChange?: () => void;
 }
 
 /** Pause-menu wrapper — preserves fight integration. */
-export function MobileHostPanel({ mode, router, combatPaused, compact }: MobileHostPanelProps) {
+export function MobileHostPanel({ mode, router, combatPaused, compact, onControllerChange }: MobileHostPanelProps) {
   return (
-    <MobileControlSettings mode={mode} router={router} allowAssignment={combatPaused || !router} compact={compact} />
+    <MobileControlSettings
+      mode={mode}
+      router={router}
+      allowAssignment={combatPaused || !router}
+      compact={compact}
+      onControllerChange={onControllerChange}
+    />
   );
 }

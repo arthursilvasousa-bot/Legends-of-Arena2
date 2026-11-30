@@ -75,3 +75,16 @@ test('gamepad source: sem mapping standard', () => {
   });
   assert.equal(pad.mapping, 'vendor');
 });
+
+test('gamepad source: formatGamepadDisplayName formata Xbox, PS5 e HID genérico', async () => {
+  const { formatGamepadDisplayName } = await import('./gamepadSource');
+  assert.equal(
+    formatGamepadDisplayName('DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)', 0),
+    'PS5 DualSense'
+  );
+  assert.equal(
+    formatGamepadDisplayName('Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)', 0),
+    'Controle Xbox'
+  );
+  assert.equal(formatGamepadDisplayName('', 1), 'Controle 2');
+});

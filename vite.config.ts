@@ -1,10 +1,28 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
 import type {Plugin} from 'vite';
 import {defineConfig} from 'vite';
-import {allowViteMobileAdminProxy} from './server/mobile/viteAdminProxyGuard';
+import {allowViteMobileAdminProxy} from './server/mobile/viteAdminProxyGuard.ts';
+
+function isLocalPortReachable(port: number, timeoutMs = 150): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({host: '127.0.0.1', port});
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
 
 function loaMobileAdminLoopbackOnly(): Plugin {
   return {
@@ -29,7 +47,23 @@ function loaMobileAdminLoopbackOnly(): Plugin {
           );
           return;
         }
-        next();
+        const mobilePort = Number(process.env.LOA_MOBILE_PORT ?? '3001') || 3001;
+        void isLocalPortReachable(mobilePort).then((reachable) => {
+          if (reachable) {
+            next();
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: 'MOBILE_HOST_UNAVAILABLE',
+              message: 'Mobile host server is not running',
+            })
+          );
+        });
       });
     },
   };
@@ -51,8 +85,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, 'dist');
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -62,7 +96,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

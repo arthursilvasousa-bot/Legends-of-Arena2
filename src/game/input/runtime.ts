@@ -1,7 +1,10 @@
 import { DeviceRegistry, type SessionIdFactory } from './deviceRegistry';
 import {
   createBrowserGamepadSource,
+  normalizeBrowserGamepad,
+  type GamepadQueryResult,
   type GamepadSource,
+  type RawGamepadData,
 } from './gamepadSource';
 import type { Scheduler } from './scheduling';
 import { createDefaultScheduler } from './scheduling';
@@ -190,12 +193,23 @@ export class InputRuntime {
   }
 
   /** For tests — immediate reconcile without scheduling. */
-  pollImmediate(): void {
+  pollImmediate(eventGamepad?: Gamepad | null): void {
     if (!this.running || this.destroyed || !this.registry.isAlive()) return;
     const before = this.captureSessionGenerations();
-    const result = this.gamepadSource.query();
+    let result: GamepadQueryResult = this.gamepadSource.query();
     const ts = this.clock();
     if (!result.ok && !this.gamepadSource.apiPresent) {
+      if (eventGamepad && eventGamepad.connected !== false) {
+        const idx = typeof eventGamepad.index === 'number' && eventGamepad.index >= 0 ? Math.floor(eventGamepad.index) : 0;
+        const pads: (RawGamepadData | null)[] = [];
+        while (pads.length <= idx) pads.push(null);
+        pads[idx] = normalizeBrowserGamepad(eventGamepad, idx);
+        const reconcile = this.registry.reconcile({ ok: true, pads }, ts);
+        this.connectedCount = reconcile.connectedCount;
+        this.applyPollingMode();
+        this.publishReconcileDelta(before, ts);
+        return;
+      }
       void this.registry.reconcile(
         { ok: false, reason: 'unavailable', error: 'api_unavailable', pads: [] },
         ts
@@ -205,6 +219,19 @@ export class InputRuntime {
       this.publishReconcileDelta(before, ts);
       return;
     }
+    if (result.ok && eventGamepad && eventGamepad.connected !== false) {
+      const idx =
+        typeof eventGamepad.index === 'number' && eventGamepad.index >= 0
+          ? Math.floor(eventGamepad.index)
+          : 0;
+      const existing = idx < result.pads.length ? result.pads[idx] : null;
+      if (!existing || !existing.connected) {
+        const pads = [...result.pads];
+        while (pads.length <= idx) pads.push(null);
+        pads[idx] = normalizeBrowserGamepad(eventGamepad, idx);
+        result = { ok: true, pads };
+      }
+    }
     const reconcile = this.registry.reconcile(result, ts);
     this.connectedCount = reconcile.connectedCount;
     this.applyPollingMode();
@@ -212,9 +239,10 @@ export class InputRuntime {
   }
 
   private registerDomListeners(hooks: InputRuntimeWindowHooks): void {
-    const onGamepadConnected: EventListener = () => {
+    const onGamepadConnected: EventListener = (ev) => {
       if (!this.running || this.destroyed) return;
-      this.pollImmediate();
+      const pad = ev ? (ev as GamepadEvent).gamepad : null;
+      this.pollImmediate(pad);
       this.schedulePolling();
     };
     const onGamepadDisconnected: EventListener = (ev) => {

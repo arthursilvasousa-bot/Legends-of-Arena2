@@ -32,6 +32,7 @@ export type BindingField =
   | 'special3'
   | 'special4'
   | 'start'
+  | 'pause'
   | 'select'
   | 'dpadUp'
   | 'dpadDown'
@@ -92,7 +93,7 @@ export function bindingFieldsForKind(kind: ProfileKind): BindingField[] {
         'special2',
         'special3',
         'special4',
-        'start',
+        'pause',
         'dpadUp',
         'dpadDown',
         'dpadLeft',
@@ -173,6 +174,7 @@ export function fieldLabel(field: BindingField): string {
     special3: 'Especial 3',
     special4: 'Especial 4',
     start: 'Start / Pausa',
+    pause: 'Start / Pausa',
     select: 'Select',
     dpadUp: 'Cima (botão)',
     dpadDown: 'Baixo (botão)',

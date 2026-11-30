@@ -18,12 +18,17 @@ export type CaptureResult =
 
 export type CaptureState = 'idle' | 'wait_release' | 'listen';
 
+const STEADY_TRIGGER_PROMOTE_SNAPSHOTS = 10;
+
 export class PhysicalInputCapture {
   private state: CaptureState = 'idle';
   private sessionId: string | null = null;
   private target: CaptureTarget | null = null;
   private readonly armedPressed = new Set<number>();
   private readonly armedAxesAbove = new Set<number>();
+  private readonly armedAxisStartValues = new Map<number, number>();
+  private readonly steadyNegativeTicks = new Map<number, number>();
+  private axisRestBaselines: number[] = [];
   private readonly listenPrevPressed = new Set<number>();
   private listenPrevAxes: number[] = [];
   private readonly deadzone: number;
@@ -42,13 +47,24 @@ export class PhysicalInputCapture {
     this.state = 'wait_release';
     this.armedPressed.clear();
     this.armedAxesAbove.clear();
+    this.armedAxisStartValues.clear();
+    this.steadyNegativeTicks.clear();
+    this.axisRestBaselines = snapshot.axes.map(() => 0);
     this.listenPrevPressed.clear();
     this.listenPrevAxes = snapshot.axes.map((v) => v ?? 0);
     for (let i = 0; i < snapshot.buttons.length; i++) {
       if (snapshot.buttons[i]?.pressed) this.armedPressed.add(i);
     }
-    for (let i = 0; i < snapshot.axes.length; i++) {
-      if (Math.abs(snapshot.axes[i] ?? 0) >= this.deadzone) this.armedAxesAbove.add(i);
+    const needsAxisNeutral = target.kind === 'axis' || target.kind === 'axis_direction';
+    if (needsAxisNeutral) {
+      for (let i = 0; i < snapshot.axes.length; i++) {
+        const val = snapshot.axes[i] ?? 0;
+        if (Math.abs(val) >= this.deadzone) {
+          this.armedAxesAbove.add(i);
+          this.armedAxisStartValues.set(i, val);
+          this.steadyNegativeTicks.set(i, 0);
+        }
+      }
     }
   }
 
@@ -58,15 +74,37 @@ export class PhysicalInputCapture {
     this.target = null;
     this.armedPressed.clear();
     this.armedAxesAbove.clear();
+    this.armedAxisStartValues.clear();
+    this.steadyNegativeTicks.clear();
+    this.axisRestBaselines = [];
     this.listenPrevPressed.clear();
     this.listenPrevAxes = [];
   }
 
   private axesNeutral(snapshot: DeviceSnapshot): boolean {
-    for (const idx of this.armedAxesAbove) {
-      if (Math.abs(snapshot.axes[idx] ?? 0) >= this.deadzone) return false;
+    let allClear = true;
+    for (const idx of [...this.armedAxesAbove]) {
+      const v = snapshot.axes[idx] ?? 0;
+      const baseline = this.axisRestBaselines[idx] ?? 0;
+      if (Math.abs(v - baseline) < this.deadzone) {
+        this.armedAxesAbove.delete(idx);
+        continue;
+      }
+      const startVal = this.armedAxisStartValues.get(idx) ?? v;
+      if (v <= -0.95 && Math.abs(v - startVal) <= 0.02) {
+        const ticks = (this.steadyNegativeTicks.get(idx) ?? 0) + 1;
+        this.steadyNegativeTicks.set(idx, ticks);
+        if (ticks >= STEADY_TRIGGER_PROMOTE_SNAPSHOTS) {
+          this.axisRestBaselines[idx] = v;
+          this.armedAxesAbove.delete(idx);
+          continue;
+        }
+      } else {
+        this.steadyNegativeTicks.set(idx, 0);
+      }
+      allClear = false;
     }
-    return true;
+    return allClear;
   }
 
   onSnapshot(snapshot: DeviceSnapshot): CaptureResult | 'disconnected' | null {
@@ -106,8 +144,9 @@ export class PhysicalInputCapture {
     }
 
     for (let axis = 0; axis < snapshot.axes.length; axis++) {
-      const v = snapshot.axes[axis] ?? 0;
-      const prev = this.listenPrevAxes[axis] ?? 0;
+      const baseline = this.axisRestBaselines[axis] ?? 0;
+      const v = (snapshot.axes[axis] ?? 0) - baseline;
+      const prev = (this.listenPrevAxes[axis] ?? baseline) - baseline;
       const wasNeutral = Math.abs(prev) < this.deadzone;
       const isActive = Math.abs(v) >= this.deadzone;
       if (!wasNeutral || !isActive) continue;

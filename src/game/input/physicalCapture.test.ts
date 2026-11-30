@@ -87,4 +87,57 @@ describe('PhysicalInputCapture', () => {
     const press = padButtons(16, [12], undefined, 'sess-g', 2);
     assert.deepEqual(cap.onSnapshot(press), { kind: 'dpad', index: 12 });
   });
+
+  it('captures button without deadlocking when Bluetooth analog triggers rest at -1', () => {
+    const cap = new PhysicalInputCapture(0.2);
+    const btResting = makeSnapshot({
+      sessionId: 'sess-bt',
+      axes: [0, 0, -1, 0, 0, -1],
+      buttons: Array.from({ length: 14 }, () => ({})),
+    });
+    cap.start('sess-bt', btResting, { kind: 'button', field: 'punch' });
+    cap.onSnapshot({ ...btResting, snapshotGeneration: 2 });
+    assert.equal(cap.getState(), 'listen');
+    const press = makeSnapshot({
+      sessionId: 'sess-bt',
+      axes: [0, 0, -1, 0, 0, -1],
+      buttons: Array.from({ length: 14 }, (_, i) => (i === 0 ? { pressed: true, value: 1 } : {})),
+      generation: 3,
+    });
+    assert.deepEqual(cap.onSnapshot(press), { kind: 'button', index: 0 });
+  });
+
+  it('promotes steady -1 trigger rest axis baseline during axis capture instead of deadlocking', () => {
+    const cap = new PhysicalInputCapture(0.2);
+    const btResting = makeSnapshot({
+      sessionId: 'sess-bt-ax',
+      axes: [0, 0, -1, -1],
+      buttons: Array.from({ length: 14 }, () => ({})),
+    });
+    cap.start('sess-bt-ax', btResting, { kind: 'axis_direction', field: 'right' });
+    assert.equal(cap.getState(), 'wait_release');
+    for (let g = 2; g <= 12; g++) {
+      cap.onSnapshot(
+        makeSnapshot({
+          sessionId: 'sess-bt-ax',
+          axes: [0, 0, -1, -1],
+          buttons: Array.from({ length: 14 }, () => ({})),
+          generation: g,
+        })
+      );
+    }
+    assert.equal(cap.getState(), 'listen');
+    const moveRight = makeSnapshot({
+      sessionId: 'sess-bt-ax',
+      axes: [0.9, 0, -1, -1],
+      buttons: Array.from({ length: 14 }, () => ({})),
+      generation: 13,
+    });
+    assert.deepEqual(cap.onSnapshot(moveRight), {
+      kind: 'axis',
+      axis: 0,
+      direction: 'positive',
+      invert: false,
+    });
+  });
 });

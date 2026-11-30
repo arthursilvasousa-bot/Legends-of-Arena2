@@ -11,7 +11,14 @@ import type {
   UnavailableActionId,
   DirectionBindings,
 } from './types';
-import { MODERN_MIN_AXIS_COUNT, MODERN_MIN_BUTTON_COUNT, MODERN_PROFILE } from './presets';
+import {
+  DEFAULT_AXIS_DIRECTION_BINDINGS,
+  MODERN_BUTTON_MAP,
+  MODERN_MIN_AXIS_COUNT,
+  MODERN_MIN_BUTTON_COUNT,
+  MODERN_PROFILE,
+  createClassic4Profile,
+} from './presets';
 import { hasHorizontalMovement, hasVerticalMovement } from '../directionConfig';
 
 function pushIndexIssue(
@@ -342,6 +349,66 @@ export function recommendModernProfile(snapshot: DeviceSnapshot): ModernProfile 
   if (snapshot.capabilities.axisCount < MODERN_MIN_AXIS_COUNT) return null;
   const validation = validateProfile(MODERN_PROFILE, snapshot.capabilities);
   return validation.valid ? MODERN_PROFILE : null;
+}
+
+/**
+ * Fallback profile for Bluetooth / generic HID gamepads reporting mapping === ""
+ * when sufficient buttons and dual axes exist.
+ */
+export function recommendCompatibleFallbackProfile(snapshot: DeviceSnapshot): ControllerProfile | null {
+  if (snapshot.mapping !== '') return null;
+  const { buttonCount, axisCount } = snapshot.capabilities;
+  if (axisCount < MODERN_MIN_AXIS_COUNT) return null;
+
+  if (buttonCount >= MODERN_MIN_BUTTON_COUNT) {
+    const m = MODERN_BUTTON_MAP;
+    const bindings: CustomPhysicalBindings = {
+      kick: m.kick,
+      grab: m.grab,
+      punch: m.punch,
+      block: m.block,
+      special1: m.special1,
+      special2: m.special2,
+      special3: m.special3,
+      special4: m.special4,
+      ...(buttonCount > m.select ? { select: m.select } : {}),
+      ...(buttonCount > m.pause ? { pause: m.pause } : {}),
+      ...(buttonCount >= 16
+        ? {
+            dpadUp: m.dpadUp,
+            dpadDown: m.dpadDown,
+            dpadLeft: m.dpadLeft,
+            dpadRight: m.dpadRight,
+          }
+        : {}),
+      ...DEFAULT_AXIS_DIRECTION_BINDINGS,
+      analogTriggerIndices: [6, 7],
+    };
+    const custom: ControllerProfile = Object.freeze({
+      kind: 'custom',
+      id: 'auto-hid-standard-like',
+      bindings: Object.freeze(bindings),
+    });
+    if (validateProfile(custom, snapshot.capabilities).valid) {
+      return custom;
+    }
+  }
+
+  if (buttonCount >= 4) {
+    const classic = createClassic4Profile('auto-hid-classic4', {
+      a: 0,
+      b: 1,
+      c: 2,
+      d: 3,
+      ...(buttonCount > 9 ? { start: 9 } : buttonCount > 7 ? { start: 7 } : {}),
+      ...DEFAULT_AXIS_DIRECTION_BINDINGS,
+    });
+    if (validateProfile(classic, snapshot.capabilities).valid) {
+      return classic;
+    }
+  }
+
+  return null;
 }
 
 export function canOperateWithoutStart(profile: ControllerProfile): boolean {

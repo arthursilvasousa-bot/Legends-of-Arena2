@@ -10,19 +10,22 @@ import {
   logicalOptionsFromDraft,
   validateSavedForDevice,
   createNewCustomProfileId,
+  getSavedProfileIdForDevice,
+  setSavedProfileForDevice,
   PRESET_CLASSIC4_ID,
   type SavedInputProfileV1,
   type InputStorageV1,
 } from '../game/input/inputPersistence';
 import { bindingFieldsForKind, createEmptyDraft, fieldLabel, type BindingField } from '../game/input/profileDraft';
 import { MODERN_PROFILE } from '../game/input/profiles/presets';
-import { recommendModernProfile } from '../game/input/profiles/validation';
-import type { DeviceRegistryView, DeviceSessionRecord } from '../game/input/types';
+import { recommendCompatibleFallbackProfile, recommendModernProfile } from '../game/input/profiles/validation';
+import type { DeviceRegistryView, DeviceSessionRecord, DeviceSnapshot } from '../game/input/types';
 import type { CombatInputRouter, PlayerSlot } from '../game/input/combatInputRouter';
 import type { InputRuntime } from '../game/input/runtime';
 import type { ProfileKind } from '../game/input/profiles/types';
 import { applyDirectionCapture, isDirectionCaptureField } from '../game/input/directionCaptureApply';
 import { sanitizeNormalizationOptions, DEFAULT_NORMALIZATION } from '../game/input/profiles/types';
+import { setGamepadNavigationSuspended } from '../game/navigation';
 
 export interface GamepadConfigPanelProps {
   session: DeviceSessionRecord;
@@ -52,9 +55,12 @@ export function GamepadConfigPanel({
 }: GamepadConfigPanelProps) {
   const captureRef = useRef(new PhysicalInputCapture(DEFAULT_NORMALIZATION.deadzone));
   const [storage, setStorage] = useState<InputStorageV1>(() => loadInputStorage());
+  const [liveSnap, setLiveSnap] = useState<DeviceSnapshot | null>(() => session.latestSnapshot);
   const [selectedProfileId, setSelectedProfileId] = useState<string>(() => {
-    const snap = session.latestSnapshot;
-    if (snap && recommendModernProfile(snap)) return MODERN_PROFILE.id;
+    const savedId = getSavedProfileIdForDevice(session.browserId);
+    if (savedId) return savedId;
+    const initialSnap = session.latestSnapshot;
+    if (initialSnap && recommendModernProfile(initialSnap)) return MODERN_PROFILE.id;
     return PRESET_CLASSIC4_ID;
   });
   const [draft, setDraft] = useState<SavedInputProfileV1 | null>(null);
@@ -65,7 +71,11 @@ export function GamepadConfigPanel({
   const [comboMs, setComboMs] = useState(80);
   const [deadzonePct, setDeadzonePct] = useState(20);
 
-  const snap = session.latestSnapshot;
+  const snap = liveSnap ?? session.latestSnapshot;
+
+  useEffect(() => {
+    setLiveSnap(session.latestSnapshot);
+  }, [session.sessionId, session.latestSnapshot]);
 
   const selectedSaved = useMemo(
     () => storage.profiles.find((p) => p.id === selectedProfileId) ?? storage.profiles[0],
@@ -74,9 +84,11 @@ export function GamepadConfigPanel({
 
   useEffect(() => {
     router.setInputSuspended(true);
+    setGamepadNavigationSuspended('gamepad-config', true);
     return () => {
       captureRef.current.cancel();
       router.setInputSuspended(false);
+      setGamepadNavigationSuspended('gamepad-config', false);
     };
   }, [router]);
 
@@ -112,9 +124,16 @@ export function GamepadConfigPanel({
   }, [draft, snap]);
 
   useEffect(() => {
-    if (!runtime || !captureMode || !snap) return;
+    if (!runtime || !captureMode) return;
     const unsub = runtime.subscribe((pub) => {
+      if (pub.kind === 'sessionDisconnected' && pub.sessionId === session.sessionId) {
+        setStatus('Dispositivo desconectado.');
+        setCaptureMode(null);
+        captureRef.current.cancel();
+        return;
+      }
       if (pub.kind !== 'snapshot' || pub.sessionId !== session.sessionId) return;
+      setLiveSnap(pub.snapshot);
       const result = captureRef.current.onSnapshot(pub.snapshot);
       if (!result) return;
       if (result === 'disconnected') {
@@ -126,7 +145,7 @@ export function GamepadConfigPanel({
       applyCaptureResult(captureMode.field, result);
     });
     return unsub;
-  }, [runtime, captureMode, session.sessionId, snap]);
+  }, [runtime, captureMode, session.sessionId]);
 
   const applyCaptureResult = useCallback(
     (field: BindingField, result: CaptureResult) => {
@@ -148,7 +167,11 @@ export function GamepadConfigPanel({
   );
 
   const startCapture = (field: BindingField) => {
-    if (!snap) return;
+    const freshSnap =
+      runtime?.getView().registry.sessions.find((s) => s.sessionId === session.sessionId)?.latestSnapshot ??
+      snap;
+    if (!freshSnap) return;
+    setLiveSnap(freshSnap);
     let target: import('../game/input/physicalCapture').CaptureTarget;
     if (isDirectionCaptureField(field)) {
       target = { kind: 'axis_direction', field };
@@ -160,7 +183,7 @@ export function GamepadConfigPanel({
     } else {
       target = { kind: 'button', field };
     }
-    captureRef.current.start(session.sessionId, snap, target);
+    captureRef.current.start(session.sessionId, freshSnap, target);
     setCaptureMode({ field, target });
     setCapturePreview(null);
     setStatus(`Pressione o botão para: ${fieldLabel(field)}`);
@@ -197,6 +220,7 @@ export function GamepadConfigPanel({
       return;
     }
     setStorage(next);
+    setSavedProfileForDevice(session.browserId, toSave.id);
     setStatus('Configuração salva.');
     setValidationMsg(null);
   };
@@ -216,10 +240,13 @@ export function GamepadConfigPanel({
   };
 
   const assignSlot = (slot: PlayerSlot) => {
-    if (!draft || !snap) return;
+    const activeRegistry = runtime?.getView().registry ?? registry;
+    const currentSnap =
+      activeRegistry.sessions.find((s) => s.sessionId === session.sessionId)?.latestSnapshot ?? snap;
+    if (!draft || !currentSnap) return;
     const controller =
       draft.kind === 'modern'
-        ? recommendModernProfile(snap)
+        ? recommendModernProfile(currentSnap) ?? recommendCompatibleFallbackProfile(currentSnap)
         : savedProfileToController({ ...draft, combo: { comboWindowMs: comboMs } });
     if (!controller) {
       setValidationMsg('Perfil inválido.');
@@ -228,8 +255,8 @@ export function GamepadConfigPanel({
     if (draft.kind !== 'modern') {
       const v = validateSavedForDevice(
         { ...draft, combo: { comboWindowMs: comboMs } },
-        snap.capabilities.buttonCount,
-        snap.capabilities.axisCount
+        currentSnap.capabilities.buttonCount,
+        currentSnap.capabilities.axisCount
       );
       if (!v.valid) {
         setValidationMsg(v.issues.map((i) => i.message).join(' · '));
@@ -240,14 +267,15 @@ export function GamepadConfigPanel({
       { ...draft, combo: { comboWindowMs: comboMs }, normalization: { ...draft.normalization, deadzone: deadzonePct / 100 } },
       controller
     );
-    if (!router.queueGamepadWithProfile(slot, session.sessionId, controller, registry, logicalOptions)) {
+    if (!router.queueGamepadWithProfile(slot, session.sessionId, controller, activeRegistry, logicalOptions)) {
       setValidationMsg('Não foi possível atribuir (verifique conflitos P1/P2).');
       return;
     }
-    if (!router.confirmPendingAssignment(registry)) {
+    if (!router.confirmPendingAssignment(activeRegistry)) {
       setValidationMsg('Confirmação de atribuição falhou.');
       return;
     }
+    setSavedProfileForDevice(session.browserId, draft.id);
     router.setInputSuspended(false);
     onApplied();
     onClose();

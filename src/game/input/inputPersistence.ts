@@ -236,4 +236,108 @@ export function createNewCustomProfileId(): string {
   return `custom_${Date.now()}`;
 }
 
+export const INPUT_PREFS_STORAGE_KEY = 'legends_arena_input_prefs_v1';
+
+export type SlotPreferredMode = 'auto' | 'keyboard';
+
+export interface InputPreferencesV1 {
+  schemaVersion: 1;
+  slotMode: { 1: SlotPreferredMode; 2: SlotPreferredMode };
+  deviceProfileByKey: Record<string, string>;
+}
+
+export function defaultInputPreferences(): InputPreferencesV1 {
+  return {
+    schemaVersion: 1,
+    slotMode: { 1: 'auto', 2: 'auto' },
+    deviceProfileByKey: {},
+  };
+}
+
+export function normalizeDevicePreferenceKey(browserId: string): string {
+  const trimmed = String(browserId ?? '').trim().toLowerCase();
+  return trimmed || '__unknown_gamepad__';
+}
+
+export function loadInputPreferences(): InputPreferencesV1 {
+  if (typeof localStorage === 'undefined') return defaultInputPreferences();
+  try {
+    const raw = localStorage.getItem(INPUT_PREFS_STORAGE_KEY);
+    if (!raw) return defaultInputPreferences();
+    const parsed = JSON.parse(raw) as Partial<InputPreferencesV1> | null;
+    if (!parsed || parsed.schemaVersion !== 1) return defaultInputPreferences();
+    const p1: SlotPreferredMode = parsed.slotMode?.[1] === 'keyboard' ? 'keyboard' : 'auto';
+    const p2: SlotPreferredMode = parsed.slotMode?.[2] === 'keyboard' ? 'keyboard' : 'auto';
+    const deviceProfileByKey: Record<string, string> = {};
+    if (parsed.deviceProfileByKey && typeof parsed.deviceProfileByKey === 'object') {
+      for (const [k, v] of Object.entries(parsed.deviceProfileByKey)) {
+        if (typeof k === 'string' && typeof v === 'string' && k.length > 0 && v.length > 0) {
+          deviceProfileByKey[k] = v;
+        }
+      }
+    }
+    return { schemaVersion: 1, slotMode: { 1: p1, 2: p2 }, deviceProfileByKey };
+  } catch {
+    return defaultInputPreferences();
+  }
+}
+
+export function saveInputPreferences(prefs: InputPreferencesV1): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    localStorage.setItem(INPUT_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function setSlotInputModePreference(slot: 1 | 2, mode: SlotPreferredMode): InputPreferencesV1 {
+  const prefs = loadInputPreferences();
+  const next: InputPreferencesV1 = {
+    ...prefs,
+    slotMode: {
+      ...prefs.slotMode,
+      [slot]: mode,
+    },
+  };
+  saveInputPreferences(next);
+  return next;
+}
+
+export function setSavedProfileForDevice(browserId: string, profileId: string): InputPreferencesV1 {
+  const prefs = loadInputPreferences();
+  const key = normalizeDevicePreferenceKey(browserId);
+  const next: InputPreferencesV1 = {
+    ...prefs,
+    deviceProfileByKey: {
+      ...prefs.deviceProfileByKey,
+      [key]: profileId,
+    },
+  };
+  saveInputPreferences(next);
+  return next;
+}
+
+export function getSavedProfileIdForDevice(browserId: string): string | null {
+  const prefs = loadInputPreferences();
+  return prefs.deviceProfileByKey[normalizeDevicePreferenceKey(browserId)] ?? null;
+}
+
+export function resolveSavedProfileForDevice(
+  browserId: string
+): { profile: ControllerProfile; logicalOptions: LogicalInputOptions } | null {
+  const profileId = getSavedProfileIdForDevice(browserId);
+  if (!profileId) return null;
+  const storage = loadInputStorage();
+  const saved = storage.profiles.find((p) => p.id === profileId);
+  if (!saved) return null;
+  const controller = savedProfileToController(saved);
+  if (!controller) return null;
+  return {
+    profile: controller,
+    logicalOptions: savedProfileToLogicalOptions(saved, controller),
+  };
+}
+
 export { PRESET_CLASSIC4_ID, PRESET_SIX_ID };

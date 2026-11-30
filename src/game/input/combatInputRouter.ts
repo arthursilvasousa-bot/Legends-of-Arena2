@@ -5,9 +5,18 @@
 import { createEmptyInput } from '../combatEngine';
 import type { GameMode, InputState } from '../types';
 import type { ControllerProfile, LogicalInputOptions } from './profiles/types';
-import { DEFAULT_LOGICAL_INPUT_OPTIONS } from './profiles/types';
-import { MODERN_PROFILE } from './profiles/presets';
-import { recommendModernProfile, validateProfileForSnapshot } from './profiles/validation';
+import {
+  DEFAULT_COMBO_OPTIONS,
+  DEFAULT_LOGICAL_INPUT_OPTIONS,
+  normalizationOptionsForProfile,
+} from './profiles/types';
+import {
+  recommendCompatibleFallbackProfile,
+  recommendModernProfile,
+  validateProfileForSnapshot,
+} from './profiles/validation';
+import { formatGamepadDisplayName } from './gamepadSource';
+import { resolveSavedProfileForDevice } from './inputPersistence';
 import type { DeviceRegistryView, DeviceSessionId, DeviceSessionRecord } from './types';
 import type { InputRuntimePublication } from './runtime';
 import type { InputRuntime } from './runtime';
@@ -93,9 +102,9 @@ export function logicalFrameToInputState(frame: LogicalInputFrame): InputState {
 }
 
 function sessionLabel(record: DeviceSessionRecord, index: number): string {
-  const idx = record.browserIndex ?? '?';
-  const short = record.sessionId.slice(0, 8);
-  return `Gamepad ${index + 1} · idx ${idx} · ${short}`;
+  const idx = record.browserIndex ?? index;
+  const name = formatGamepadDisplayName(record.browserId, idx);
+  return `${name} · porta ${idx + 1}`;
 }
 
 export class CombatInputRouter {
@@ -156,11 +165,11 @@ export class CombatInputRouter {
         if (rec.connectionState !== 'connected' || !rec.latestSnapshot) continue;
         const snap = rec.latestSnapshot;
         const recommended = recommendModernProfile(snap);
-        const validation = validateProfileForSnapshot(MODERN_PROFILE, snap);
+        const resolved = this.resolveProfile(rec);
         available.push({
           sessionId: rec.sessionId,
           label: sessionLabel(rec, i),
-          profileAccepted: validation.valid,
+          profileAccepted: resolved !== null,
           recommendedModern: recommended !== null,
         });
         i += 1;
@@ -292,9 +301,11 @@ export class CombatInputRouter {
   }
 
   queueGamepadAssignment(slot: PlayerSlot, sessionId: DeviceSessionId, registry: DeviceRegistryView): boolean {
-    const profile = this.resolveProfileForSession(sessionId, registry);
-    if (!profile) return false;
-    return this.queueGamepadWithProfile(slot, sessionId, profile, registry);
+    const rec = registry.sessions.find((s) => s.sessionId === sessionId);
+    if (!rec) return false;
+    const entry = this.resolveProfileEntry(rec);
+    if (!entry) return false;
+    return this.queueGamepadWithProfile(slot, sessionId, entry.profile, registry, entry.logicalOptions);
   }
 
   queueGamepadWithProfile(
@@ -628,14 +639,44 @@ export class CombatInputRouter {
     return this.resolveProfile(rec);
   }
 
-  private resolveProfile(rec: DeviceSessionRecord): ControllerProfile | null {
-    const override = this.overriddenProfiles.get(rec.sessionId);
-    if (override) return override;
+  private resolveProfileEntry(
+    rec: DeviceSessionRecord
+  ): { profile: ControllerProfile; logicalOptions: LogicalInputOptions } | null {
     const snap = rec.latestSnapshot;
     if (!snap) return null;
+    const override = this.overriddenProfiles.get(rec.sessionId);
+    if (override) {
+      return {
+        profile: override,
+        logicalOptions: this.sessionLogicalOptions.get(rec.sessionId) ?? {
+          normalization: normalizationOptionsForProfile(override),
+          combo: DEFAULT_COMBO_OPTIONS,
+        },
+      };
+    }
+    const saved = resolveSavedProfileForDevice(rec.browserId);
+    if (saved && validateProfileForSnapshot(saved.profile, snap).valid) {
+      return saved;
+    }
     const modern = recommendModernProfile(snap);
-    if (modern) return modern;
+    if (modern) {
+      return { profile: modern, logicalOptions: DEFAULT_LOGICAL_INPUT_OPTIONS };
+    }
+    const fallback = recommendCompatibleFallbackProfile(snap);
+    if (fallback) {
+      return {
+        profile: fallback,
+        logicalOptions: {
+          normalization: normalizationOptionsForProfile(fallback),
+          combo: DEFAULT_COMBO_OPTIONS,
+        },
+      };
+    }
     return null;
+  }
+
+  private resolveProfile(rec: DeviceSessionRecord): ControllerProfile | null {
+    return this.resolveProfileEntry(rec)?.profile ?? null;
   }
 
   buildPlayerInput(

@@ -15,16 +15,70 @@ import type { GameMode } from '../game/types';
 import { isForbiddenNavigationScheme, parseHttpUrl, parseWebSocketUrl } from '../game/input/mobile/safeUrl';
 import { pairDisplayFromHostState, secondsRemaining, type PairDisplayState } from '../game/input/mobile/pairDisplay';
 
+import type { DeviceRegistryView, DeviceSnapshot } from '../game/input/types';
+import {
+  formatGamepadDisplayName,
+  getInstalledInputRuntime,
+  getSavedProfileIdForDevice,
+  loadInputPreferences,
+  recommendCompatibleFallbackProfile,
+  recommendModernProfile,
+  setSlotInputModePreference,
+  type InputPreferencesV1,
+  type SlotPreferredMode,
+} from '../game/input';
+import { setGamepadNavigationSuspended } from '../game/navigation';
+
 export interface MobileControlSettingsProps {
   mode: GameMode;
   router: CombatInputRouter | null;
   allowAssignment: boolean;
   compact?: boolean;
+  onControllerChange?: () => void;
 }
 
 type InputTab = 'keyboard' | 'gamepad' | 'mobile';
 
-export function MobileControlSettings({ mode, router, allowAssignment, compact }: MobileControlSettingsProps) {
+function topologySignature(reg: DeviceRegistryView | null): string {
+  if (!reg) return 'none';
+  return `${reg.apiStatus}|${reg.lastError ?? ''}|${reg.connectedCount}|${reg.sessions
+    .map((s) => `${s.sessionId}:${s.connectionState}:${s.mapping}:${s.latestSnapshot ? 1 : 0}`)
+    .join(',')}`;
+}
+
+function summarizeActiveGamepadInputs(
+  snap: DeviceSnapshot,
+  restAxes: Record<number, number>
+): string {
+  const active: string[] = [];
+  for (let i = 0; i < snap.buttons.length; i++) {
+    if (snap.buttons[i]?.pressed) {
+      active.push(`Botão ${i}`);
+      if (active.length >= 3) break;
+    }
+  }
+  if (active.length < 3) {
+    for (let i = 0; i < snap.axes.length; i++) {
+      const v = snap.axes[i] ?? 0;
+      if (restAxes[i] === undefined) {
+        restAxes[i] = Math.abs(v) > 0.85 ? v : 0;
+      }
+      if (Math.abs(v - restAxes[i]) > 0.45) {
+        active.push(`Eixo ${i}`);
+        if (active.length >= 3) break;
+      }
+    }
+  }
+  return active.join(' · ');
+}
+
+export function MobileControlSettings({
+  mode,
+  router,
+  allowAssignment,
+  compact,
+  onControllerChange,
+}: MobileControlSettingsProps) {
   const session = getMobileHostSession();
   const [tab, setTab] = useState<InputTab>('mobile');
   const [state, setState] = useState<MobileHostPublicState>(() => session.client.getState());
@@ -43,9 +97,65 @@ export function MobileControlSettings({ mode, router, allowAssignment, compact }
   const [setupSnap, setSetupSnap] = useState<MobileSetupSnapshot>(() => session.setup.getSnapshot());
   const [phoneCount, setPhoneCount] = useState<PhoneCountMode>(1);
   const [onePhoneSlot, setOnePhoneSlot] = useState<PlayerSlot>(1);
+  const [gamepadRegistry, setGamepadRegistry] = useState<DeviceRegistryView | null>(
+    () => getInstalledInputRuntime()?.getView().registry ?? null
+  );
+  const [activeGamepadInputs, setActiveGamepadInputs] = useState<Record<string, string>>({});
+  const [inputPrefs, setInputPrefs] = useState<InputPreferencesV1>(() => loadInputPreferences());
+  const [, setRouterRev] = useState(0);
+  const lastTopologySigRef = useRef<string>('init');
+  const axisRestBySessionRef = useRef<Record<string, Record<number, number>>>({});
 
   useEffect(() => session.client.subscribe(setState), [session]);
   useEffect(() => session.subscribeSetup(setSetupSnap), [session]);
+
+  useEffect(() => {
+    if (tab !== 'gamepad') {
+      setGamepadNavigationSuspended('mobile-settings-gamepad', false);
+      return;
+    }
+    setGamepadNavigationSuspended('mobile-settings-gamepad', true);
+    const rt = getInstalledInputRuntime();
+    if (rt) {
+      rt.pollImmediate();
+      const reg = rt.getView().registry;
+      lastTopologySigRef.current = topologySignature(reg);
+      setGamepadRegistry(reg);
+    } else {
+      setGamepadRegistry(null);
+    }
+    setInputPrefs(loadInputPreferences());
+
+    const unsub = rt?.subscribe((pub) => {
+      const reg = rt.getView().registry;
+      const sig = topologySignature(reg);
+      if (sig !== lastTopologySigRef.current) {
+        lastTopologySigRef.current = sig;
+        setGamepadRegistry(reg);
+      }
+      if (pub.kind === 'snapshot') {
+        const rest = (axisRestBySessionRef.current[pub.sessionId] ??= {});
+        const summary = summarizeActiveGamepadInputs(pub.snapshot, rest);
+        setActiveGamepadInputs((prev) => {
+          if ((prev[pub.sessionId] ?? '') === summary) return prev;
+          return { ...prev, [pub.sessionId]: summary };
+        });
+      } else if (pub.kind === 'sessionDisconnected' || pub.kind === 'snapshotCleared') {
+        delete axisRestBySessionRef.current[pub.sessionId];
+        setActiveGamepadInputs((prev) => {
+          if (!(pub.sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[pub.sessionId];
+          return next;
+        });
+      }
+    });
+
+    return () => {
+      unsub?.();
+      setGamepadNavigationSuspended('mobile-settings-gamepad', false);
+    };
+  }, [tab]);
 
   useEffect(() => {
     session.configurePhoneCount(phoneCount, mode === 'arcade');
@@ -207,9 +317,209 @@ export function MobileControlSettings({ mode, router, allowAssignment, compact }
       )}
 
       {tab === 'gamepad' && (
-        <p className="text-slate-400">
-          Conecte o gamepad antes da luta. Atribua e calibre no menu de <strong className="text-slate-200">pausa</strong> durante o combate.
-        </p>
+        <div className="space-y-2.5 text-slate-300">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-slate-400">
+              Controles detectados:{' '}
+              <strong className="text-slate-100">
+                {gamepadRegistry?.sessions.filter((s) => s.connectionState === 'connected').length ?? 0}
+              </strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const rt = getInstalledInputRuntime();
+                rt?.pollImmediate();
+                const reg = rt?.getView().registry ?? null;
+                lastTopologySigRef.current = topologySignature(reg);
+                setGamepadRegistry(reg);
+              }}
+              className="px-2 py-1 border border-amber-500/70 bg-amber-950/30 hover:bg-amber-900/40 text-amber-200 text-xs cursor-pointer"
+            >
+              Verificar controles
+            </button>
+          </div>
+
+          {(gamepadRegistry?.apiStatus === 'unavailable' || gamepadRegistry?.apiStatus === 'error') && (
+            <p className="text-rose-300 text-xs border border-rose-800/60 bg-rose-950/30 p-2 rounded">
+              API de Gamepad indisponível ou bloqueada neste navegador
+              {gamepadRegistry.lastError ? `: ${gamepadRegistry.lastError}` : '.'}
+            </p>
+          )}
+
+          {(() => {
+            const connected = (gamepadRegistry?.sessions ?? []).filter(
+              (s) => s.connectionState === 'connected'
+            );
+            if (connected.length === 0) {
+              return (
+                <div className="border border-[#3c2d57] bg-[#161024] p-2.5 rounded space-y-1 text-slate-400">
+                  <p className="text-slate-200 font-semibold">
+                    Nenhum controle Xbox, PS5 ou USB detectado.
+                  </p>
+                  <p className="text-xs leading-relaxed">
+                    Se o controle já estiver pareado via <strong className="text-amber-200">Bluetooth</strong> no
+                    dispositivo, pressione <strong className="text-amber-200">qualquer botão</strong> no controle (X,
+                    A, Start ou direcional) com esta janela em foco para o navegador ativá-lo.
+                  </p>
+                </div>
+              );
+            }
+            return (
+              <ul className="space-y-2">
+                {connected.map((s, idx) => {
+                  const displayName = formatGamepadDisplayName(s.browserId, s.browserIndex ?? idx);
+                  const snap = s.latestSnapshot;
+                  const savedId = getSavedProfileIdForDevice(s.browserId);
+                  const isStandard = snap ? recommendModernProfile(snap) !== null : s.mapping === 'standard';
+                  const hasFallback = snap ? recommendCompatibleFallbackProfile(snap) !== null : false;
+                  const compatible = Boolean(savedId || isStandard || hasFallback);
+                  const activeText = activeGamepadInputs[s.sessionId];
+                  const p1Assigned = router?.getSlotAssignment(1).sessionId === s.sessionId;
+                  const p2Assigned = router?.getSlotAssignment(2).sessionId === s.sessionId;
+
+                  const assignToSlot = (slot: PlayerSlot) => {
+                    if (!router || !gamepadRegistry || !allowAssignment) return;
+                    if (router.queueGamepadAssignment(slot, s.sessionId, gamepadRegistry)) {
+                      if (router.confirmPendingAssignment(gamepadRegistry)) {
+                        setInputPrefs(setSlotInputModePreference(slot, 'auto'));
+                        setRouterRev((v) => v + 1);
+                        onControllerChange?.();
+                      }
+                    }
+                  };
+
+                  return (
+                    <li
+                      key={s.sessionId}
+                      className="border border-[#493769] bg-[#171126] p-2 rounded space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-100">
+                          {displayName} · porta {(s.browserIndex ?? idx) + 1}
+                        </span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 border rounded ${
+                            isStandard
+                              ? 'border-emerald-500/60 text-emerald-300 bg-emerald-950/30'
+                              : compatible
+                                ? 'border-amber-500/60 text-amber-200 bg-amber-950/30'
+                                : 'border-rose-500/60 text-rose-300 bg-rose-950/30'
+                          }`}
+                        >
+                          {isStandard
+                            ? 'Padrão (pronto)'
+                            : compatible
+                              ? 'Bluetooth / HID automático'
+                              : 'Configurar na pausa'}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className={activeText ? 'text-cyan-300 font-semibold' : 'text-slate-400'}>
+                          {activeText ? `Ativo: ${activeText}` : 'Pressione qualquer botão para testar'}
+                        </span>
+                        {(p1Assigned || p2Assigned) && (
+                          <span className="text-amber-300 font-semibold">
+                            {p1Assigned ? 'Em uso no P1' : 'Em uso no P2'}
+                          </span>
+                        )}
+                      </div>
+
+                      {router && allowAssignment && (
+                        <div className="flex flex-wrap gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            disabled={!compatible}
+                            onClick={() => assignToSlot(1)}
+                            className={`px-2 py-0.5 border text-[11px] cursor-pointer disabled:opacity-40 ${
+                              p1Assigned
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                                : 'border-[#493769] bg-[#221836]'
+                            }`}
+                          >
+                            Usar no P1
+                          </button>
+                          {mode !== 'arcade' && (
+                            <button
+                              type="button"
+                              disabled={!compatible}
+                              onClick={() => assignToSlot(2)}
+                              className={`px-2 py-0.5 border text-[11px] cursor-pointer disabled:opacity-40 ${
+                                p2Assigned
+                                  ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                                  : 'border-[#493769] bg-[#221836]'
+                              }`}
+                            >
+                              Usar no P2
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            );
+          })()}
+
+          <div className="border border-[#3c2d57] bg-[#161024] p-2 rounded space-y-1.5">
+            <p className="text-[11px] text-slate-400 uppercase tracking-wide">Preferência na partida</p>
+            <div className="flex flex-wrap gap-2 items-center">
+              <span className="text-xs text-slate-300 w-7">P1:</span>
+              {(['auto', 'keyboard'] as SlotPreferredMode[]).map((prefMode) => (
+                <button
+                  key={`p1-${prefMode}`}
+                  type="button"
+                  onClick={() => {
+                    setInputPrefs(setSlotInputModePreference(1, prefMode));
+                    if (prefMode === 'keyboard' && router && allowAssignment) {
+                      router.assignKeyboard(1);
+                      setRouterRev((v) => v + 1);
+                      onControllerChange?.();
+                    }
+                  }}
+                  className={`px-2 py-0.5 border text-[11px] cursor-pointer ${
+                    inputPrefs.slotMode[1] === prefMode
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                      : 'border-[#493769] text-slate-300'
+                  }`}
+                >
+                  {prefMode === 'auto' ? 'Automático (Controle)' : 'Teclado'}
+                </button>
+              ))}
+            </div>
+            {mode !== 'arcade' && (
+              <div className="flex flex-wrap gap-2 items-center">
+                <span className="text-xs text-slate-300 w-7">P2:</span>
+                {(['auto', 'keyboard'] as SlotPreferredMode[]).map((prefMode) => (
+                  <button
+                    key={`p2-${prefMode}`}
+                    type="button"
+                    onClick={() => {
+                      setInputPrefs(setSlotInputModePreference(2, prefMode));
+                      if (prefMode === 'keyboard' && router && allowAssignment) {
+                        router.assignKeyboard(2);
+                        setRouterRev((v) => v + 1);
+                        onControllerChange?.();
+                      }
+                    }}
+                    className={`px-2 py-0.5 border text-[11px] cursor-pointer ${
+                      inputPrefs.slotMode[2] === prefMode
+                        ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                        : 'border-[#493769] text-slate-300'
+                    }`}
+                  >
+                    {prefMode === 'auto' ? 'Automático (Controle)' : 'Teclado'}
+                  </button>
+                ))}
+              </div>
+            )}
+            <p className="text-[11px] text-slate-500">
+              No modo automático, o controle conectado assume a luta ao iniciar ou ao pressionar um botão. Calibração de botões fica disponível na pausa.
+            </p>
+          </div>
+        </div>
       )}
 
       {tab === 'mobile' && (

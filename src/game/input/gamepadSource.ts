@@ -73,6 +73,63 @@ export function normalizeRawGamepad(pad: RawGamepadData): RawGamepadData {
   };
 }
 
+export function formatGamepadDisplayName(browserId: string, index?: number | null): string {
+  const raw = String(browserId ?? '').trim();
+  const lower = raw.toLowerCase();
+  if (!raw) {
+    return typeof index === 'number' ? `Controle ${index + 1}` : 'Controle Bluetooth/USB';
+  }
+  if (lower.includes('054c') && lower.includes('0ce6')) return 'PS5 DualSense';
+  if (lower.includes('dualsense')) return 'PS5 DualSense';
+  if (lower.includes('054c') && (lower.includes('09cc') || lower.includes('05c4'))) return 'PS4 DualShock 4';
+  if (lower.includes('dualshock')) return 'PS4 DualShock';
+  if (lower.includes('045e') || lower.includes('xbox') || lower.includes('xinput')) {
+    if (lower.includes('360')) return 'Controle Xbox 360';
+    return 'Controle Xbox';
+  }
+  if (lower.includes('057e') && (lower.includes('2009') || lower.includes('pro controller'))) {
+    return 'Switch Pro Controller';
+  }
+  const stripped = raw.replace(/\s*\((?:STANDARD GAMEPAD\s*)?Vendor:[^)]*\)\s*/gi, '').trim();
+  return stripped || raw;
+}
+
+export function normalizeBrowserGamepad(
+  entry: {
+    id?: string;
+    index?: number;
+    mapping?: string;
+    connected?: boolean;
+    buttons?: readonly { pressed?: boolean; value?: number; touched?: boolean }[] | ArrayLike<{ pressed?: boolean; value?: number; touched?: boolean }>;
+    axes?: readonly number[] | ArrayLike<number>;
+  },
+  fallbackIndex = 0
+): RawGamepadData {
+  const buttons: RawGamepadButton[] = [];
+  const btnArr = entry.buttons ?? [];
+  for (let b = 0; b < btnArr.length; b++) {
+    const btn = btnArr[b];
+    buttons.push({
+      pressed: Boolean(btn?.pressed),
+      value: typeof btn?.value === 'number' ? btn.value : 0,
+      touched: Boolean(btn?.touched),
+    });
+  }
+  const axes: number[] = [];
+  const axisArr = entry.axes ?? [];
+  for (let a = 0; a < axisArr.length; a++) {
+    axes.push(typeof axisArr[a] === 'number' ? axisArr[a] : 0);
+  }
+  return normalizeRawGamepad({
+    id: String(entry.id ?? ''),
+    index: typeof entry.index === 'number' ? entry.index : fallbackIndex,
+    mapping: String(entry.mapping ?? ''),
+    connected: entry.connected !== false,
+    buttons,
+    axes,
+  });
+}
+
 export function createBrowserGamepadSource(
   getNavigator: () => Navigator | undefined = () =>
     typeof globalThis !== 'undefined' ? globalThis.navigator : undefined
@@ -97,31 +154,7 @@ export function createBrowserGamepadSource(
             pads.push(null);
             continue;
           }
-          const buttons: RawGamepadButton[] = [];
-          const btnArr = entry.buttons ?? [];
-          for (let b = 0; b < btnArr.length; b++) {
-            const btn = btnArr[b];
-            buttons.push({
-              pressed: Boolean(btn?.pressed),
-              value: typeof btn?.value === 'number' ? btn.value : 0,
-              touched: Boolean(btn?.touched),
-            });
-          }
-          const axes: number[] = [];
-          const axisArr = entry.axes ?? [];
-          for (let a = 0; a < axisArr.length; a++) {
-            axes.push(typeof axisArr[a] === 'number' ? axisArr[a] : 0);
-          }
-          pads.push(
-            normalizeRawGamepad({
-              id: String(entry.id ?? ''),
-              index: typeof entry.index === 'number' ? entry.index : i,
-              mapping: String(entry.mapping ?? ''),
-              connected: entry.connected !== false,
-              buttons,
-              axes,
-            })
-          );
+          pads.push(normalizeBrowserGamepad(entry, i));
         }
         while (pads.length < MAX_SLOTS) {
           pads.push(null);

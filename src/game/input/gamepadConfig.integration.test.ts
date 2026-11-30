@@ -158,4 +158,43 @@ describe('gamepad config integration', () => {
     const kb = router.buildPlayerInput(1, new Set(), queues, null);
     assert.equal(typeof kb.punchPressed, 'boolean');
   });
+
+  it('resolves non-standard Bluetooth DualSense/Xbox controllers (mapping="") via compatible fallback', () => {
+    const router = new CombatInputRouter({ mode: 'arcade' });
+    const sid = 'sess-bt-nonstd';
+    const btSnap = makeSnapshot({
+      sessionId: sid,
+      mapping: '',
+      buttons: Array.from({ length: 15 }, () => ({})),
+      axes: [0, 0, -1, 0, 0, -1],
+    });
+    const rec = {
+      ...sessionRecord(sid, btSnap),
+      browserId: 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)',
+    };
+    const reg = registryView([rec]);
+    const pub = router.getPublicView(reg);
+    assert.equal(pub.availableSessions.length, 1);
+    assert.equal(pub.availableSessions[0].profileAccepted, true);
+    assert.equal(pub.availableSessions[0].recommendedModern, false);
+    assert.match(pub.availableSessions[0].label, /PS5 DualSense/);
+    assert.equal(router.queueGamepadAssignment(1, sid, reg), true);
+    assert.equal(router.confirmPendingAssignment(reg), true);
+    assert.equal(router.usesGamepad(1), true);
+  });
+
+  it('rejects insufficient unknown controllers consistently in getPublicView and queueGamepadAssignment', () => {
+    const router = new CombatInputRouter({ mode: 'arcade' });
+    const sid = 'sess-unk-small';
+    const unkSnap = makeSnapshot({
+      sessionId: sid,
+      mapping: 'unknown',
+      buttons: Array.from({ length: 2 }, () => ({})),
+      axes: [],
+    });
+    const reg = registryView([sessionRecord(sid, unkSnap)]);
+    const pub = router.getPublicView(reg);
+    assert.equal(pub.availableSessions[0].profileAccepted, false);
+    assert.equal(router.queueGamepadAssignment(1, sid, reg), false);
+  });
 });

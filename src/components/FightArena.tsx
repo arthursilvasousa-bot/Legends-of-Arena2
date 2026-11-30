@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Gamepad2, Pause, RotateCcw, Shield, Trophy, Users, Volume2, VolumeX } from 'lucide-react';
+import { Gamepad2, RotateCcw, Shield, Trophy, Users } from 'lucide-react';
 import { soundEngine } from '../game/audio';
 import {
   computeAiInputs,
@@ -7,6 +7,14 @@ import {
   createMatchState,
   stepMatch,
 } from '../game/combatEngine';
+import {
+  formatMatchTimer,
+  getEnergyFillPercent,
+  getHealthColorTier,
+  getHealthFillPercent,
+  isCriticalHealth,
+  isEnergyFull,
+} from '../game/combatHudHelpers';
 import { elfSpriteCache } from '../game/elfSpritesLoader';
 import { minotaurSpriteCache } from '../game/minotaurSpritesLoader';
 import { necromancerSpriteCache } from '../game/necromancerSpritesLoader';
@@ -24,14 +32,18 @@ import { ensureElvenForestAssets, ensureFavelaAssets, renderArena } from '../gam
 import { renderParticles, renderProjectilesAndHazards } from '../game/pixelEffects';
 import { renderFighter } from '../game/pixelSprites';
 import { ARENAS, CHARACTERS, STAGE_HEIGHT, STAGE_WIDTH } from '../game/roster';
-import { ArenaId, CharacterId, Difficulty, GameMode, InputState, MatchState, RoundPhase } from '../game/types';
+import { ArenaId, CharacterId, Difficulty, GameMode, InputState, MatchState } from '../game/types';
 import {
   CombatInputRouter,
   applyKeyboardKeyDown,
   getInstalledInputRuntime,
+  loadInputPreferences,
+  setSlotInputModePreference,
   type CombatInputRouterPublicView,
+  type DeviceRegistryView,
   type KeyboardQueues,
 } from '../game/input';
+import { CombatHud, type CombatHudSnapshot } from './CombatHud';
 import { PixelPortrait } from './PixelPortrait';
 import { GamepadConfigPanel } from './GamepadConfigPanel';
 import { MobileHostPanel } from './MobileHostPanel';
@@ -91,54 +103,6 @@ interface FightArenaProps {
   onGoToTitle: () => void;
 }
 
-interface HudSnapshot {
-  roundNumber: number;
-  roundPhase: RoundPhase;
-  roundBannerText: string;
-  p1Rounds: number;
-  p2Rounds: number;
-  p1Combo: number;
-  p2Combo: number;
-  p1Energy: number;
-  p2Energy: number;
-  p1FurySec: number;
-  p1FuryCooldownSec: number;
-  p2FurySec: number;
-  p2FuryCooldownSec: number;
-  p1SpecialLockSec: number;
-  p2SpecialLockSec: number;
-  p1PoisonSec: number;
-  p2PoisonSec: number;
-  p1CageUses: number;
-  p2CageUses: number;
-  p1DonoAmmo: number;
-  p2DonoAmmo: number;
-  p1DonoReloadTenths: number;
-  p2DonoReloadTenths: number;
-  p1DonoCamoTenths: number;
-  p2DonoCamoTenths: number;
-  p1DonoSpeedTenths: number;
-  p2DonoSpeedTenths: number;
-  p1DonoEnergyFlash: boolean;
-  p2DonoEnergyFlash: boolean;
-  p1AdaoChargePct: number;
-  p2AdaoChargePct: number;
-  p1AdaoCopiedName: string;
-  p2AdaoCopiedName: string;
-  p1JackKnives: number;
-  p2JackKnives: number;
-  p1BleedSec: number;
-  p2BleedSec: number;
-  p1VulnerableSec: number;
-  p2VulnerableSec: number;
-  winnerSlot: 1 | 2 | null;
-  p1Damage: number;
-  p2Damage: number;
-  p1MaxCombo: number;
-  p2MaxCombo: number;
-  elapsedTime: number;
-}
-
 export function FightArena({
   mode,
   difficulty,
@@ -186,7 +150,7 @@ export function FightArena({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  const [hud, setHud] = useState<HudSnapshot>({
+  const [hud, setHud] = useState<CombatHudSnapshot>({
     roundNumber: 1,
     roundPhase: 'intro',
     roundBannerText: 'ROUND 1',
@@ -247,7 +211,6 @@ export function FightArena({
     combatRouterRef.current = new CombatInputRouter({ mode });
   }
   const [controllerUi, setControllerUi] = useState<CombatInputRouterPublicView | null>(null);
-  const [pendingAssignSession, setPendingAssignSession] = useState<string | null>(null);
   const [configSession, setConfigSession] = useState<DeviceSessionRecord | null>(null);
   const [p1GamepadActive, setP1GamepadActive] = useState(false);
   const touchHeldRef = useRef<{
@@ -272,9 +235,52 @@ export function FightArena({
     setControllerUi(router?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
   }, []);
 
+  const tryAutoAssignGamepads = useCallback(
+    (router: CombatInputRouter, reg: DeviceRegistryView | null | undefined, currentMode: GameMode) => {
+      if (!reg || reg.apiStatus !== 'available') return false;
+      const prefs = loadInputPreferences();
+      const view = router.getPublicView(reg);
+      const recoverySlots = new Set(view.recoveryPending.map((r) => r.slot));
+      const candidateIds = view.availableSessions
+        .filter((s) => s.profileAccepted)
+        .map((s) => s.sessionId);
+      if (candidateIds.length === 0) return false;
+
+      let changed = false;
+      const usedSessions = new Set<string>();
+      const p1Current = router.getSlotAssignment(1);
+      const p2Current = router.getSlotAssignment(2);
+      if (p1Current.source === 'gamepad' && p1Current.sessionId) usedSessions.add(p1Current.sessionId);
+      if (p2Current.source === 'gamepad' && p2Current.sessionId) usedSessions.add(p2Current.sessionId);
+
+      const slots: (1 | 2)[] = currentMode === 'arcade' ? [1] : [1, 2];
+      for (const slot of slots) {
+        if (prefs.slotMode[slot] === 'keyboard') continue;
+        if (recoverySlots.has(slot)) continue;
+        const current = router.getSlotAssignment(slot);
+        if (current.source !== 'keyboard') continue;
+        const nextSession = candidateIds.find((id) => !usedSessions.has(id));
+        if (!nextSession) continue;
+        if (router.queueGamepadAssignment(slot, nextSession, reg) && router.confirmPendingAssignment(reg)) {
+          usedSessions.add(nextSession);
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        heldCodesRef.current.clear();
+        router.clearKeyboardQueues(keyboardQueuesRef.current);
+        setP1GamepadActive(router.usesGamepad(1) || router.usesMobile(1));
+      }
+      return changed;
+    },
+    []
+  );
+
   useEffect(() => {
     if (!isPaused) return;
     const session = getMobileHostSession();
+    getInstalledInputRuntime()?.pollImmediate();
     refreshControllerUi();
     const unsubClient = session.client.subscribe(() => refreshControllerUi());
     return unsubClient;
@@ -302,6 +308,7 @@ export function FightArena({
       }
       if (next) {
         const rt = getInstalledInputRuntime();
+        rt?.pollImmediate();
         setControllerUi(router?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
       }
     },
@@ -317,23 +324,57 @@ export function FightArena({
   }, [mode]);
 
   useEffect(() => {
-    combatRouterRef.current?.attachToRuntime(getInstalledInputRuntime());
-    const session = getMobileHostSession();
+    const rt = getInstalledInputRuntime();
+    rt?.pollImmediate();
     const router = combatRouterRef.current;
+    router?.attachToRuntime(rt);
+    const session = getMobileHostSession();
     router?.attachMobileBridge(session.bridge);
     bindCombatInputRouterForMobileHost(router);
     registerCombatRouterForInspect(router);
+
+    const buildSig = (reg: DeviceRegistryView | null | undefined): string => {
+      if (!reg) return 'none';
+      return `${reg.apiStatus}|${reg.connectedCount}|${reg.sessions
+        .map((s) => `${s.sessionId}:${s.connectionState}:${s.mapping}:${s.latestSnapshot ? 1 : 0}`)
+        .join(',')}`;
+    };
+
+    if (router && rt) {
+      tryAutoAssignGamepads(router, rt.getView().registry, matchRef.current.mode);
+      refreshControllerUi();
+    }
+
+    let lastTopologySig = buildSig(rt?.getView().registry);
+    const unsubRuntime = rt?.subscribe(() => {
+      const reg = rt.getView().registry;
+      const sig = buildSig(reg);
+      if (sig === lastTopologySig) return;
+      lastTopologySig = sig;
+      if (router && !pausedRef.current) {
+        tryAutoAssignGamepads(router, reg, matchRef.current.mode);
+      }
+      if (pausedRef.current) {
+        refreshControllerUi();
+      }
+      setConfigSession((prev) => {
+        if (!prev) return null;
+        return reg.sessions.find((s) => s.sessionId === prev.sessionId) ?? null;
+      });
+    });
+
     const unsubBridge = session.bridge.subscribe(() => {
       if (pausedRef.current) refreshControllerUi();
     });
-  return () => {
+    return () => {
+      unsubRuntime?.();
       unsubBridge();
       bindCombatInputRouterForMobileHost(null);
       registerCombatRouterForInspect(null);
       combatRouterRef.current?.attachMobileBridge(null);
       combatRouterRef.current?.dispose();
     };
-  }, [refreshControllerUi]);
+  }, [refreshControllerUi, tryAutoAssignGamepads]);
 
   const handleRestartMatch = useCallback(() => {
     soundEngine.playUiConfirm();
@@ -341,6 +382,11 @@ export function FightArena({
     heldCodesRef.current.clear();
     combatRouterRef.current?.clearKeyboardQueues(keyboardQueuesRef.current);
     combatRouterRef.current?.onMatchBegin();
+    if (combatRouterRef.current) {
+      const rt = getInstalledInputRuntime();
+      rt?.pollImmediate();
+      tryAutoAssignGamepads(combatRouterRef.current, rt?.getView().registry, mode);
+    }
     setP1GamepadActive(
       (combatRouterRef.current?.usesGamepad(1) || combatRouterRef.current?.usesMobile(1)) ?? false
     );
@@ -512,6 +558,18 @@ export function FightArena({
           activateGameOverIndex(gameOverMenuIndex);
         }
       },
+      onBack: () => {
+        if (!isPaused) return;
+        if (controllerUi?.canResume === false) return;
+        refreshControllerUi();
+        syncPaused(false);
+      },
+      onStart: () => {
+        if (!isPaused) return;
+        if (controllerUi?.canResume === false) return;
+        refreshControllerUi();
+        syncPaused(false);
+      },
       onOpenMenu: () => {
         if (isPaused) return;
         if (hud.roundPhase === 'match_over') {
@@ -637,6 +695,12 @@ export function FightArena({
     const start = last;
     let lastSnapshotKey = '';
     let reportedMatchOver = false;
+    let prevP1Energy = matchRef.current.f1.energy;
+    let prevP2Energy = matchRef.current.f2.energy;
+    let p1EnergyPulseTimer = 0;
+    let p2EnergyPulseTimer = 0;
+    let p1EnergyPulseKind: 'none' | 'gain' | 'spend' = 'none';
+    let p2EnergyPulseKind: 'none' | 'gain' | 'spend' = 'none';
 
     const tick = (now: number) => {
       const rawDt = (now - last) / 1000;
@@ -707,20 +771,70 @@ export function FightArena({
         }
       }
 
-      // Direct DOM bar & timer updates (zero React reconciliation at 60Hz!)
-      const p1Pct = Math.max(0, Math.min(100, (state.f1.hp / state.f1.maxHp) * 100));
-      const p1GhostPct = Math.max(0, Math.min(100, (state.f1.ghostHp / state.f1.maxHp) * 100));
-      const p2Pct = Math.max(0, Math.min(100, (state.f2.hp / state.f2.maxHp) * 100));
-      const p2GhostPct = Math.max(0, Math.min(100, (state.f2.ghostHp / state.f2.maxHp) * 100));
+      if (!pausedRef.current && (state.roundPhase === 'fighting' || state.roundPhase === 'finisher')) {
+        const e1Delta = state.f1.energy - prevP1Energy;
+        const e2Delta = state.f2.energy - prevP2Energy;
+        if (e1Delta >= 1) {
+          p1EnergyPulseKind = 'gain';
+          p1EnergyPulseTimer = 0.28;
+        } else if (e1Delta <= -1) {
+          p1EnergyPulseKind = 'spend';
+          p1EnergyPulseTimer = 0.28;
+        }
+        if (e2Delta >= 1) {
+          p2EnergyPulseKind = 'gain';
+          p2EnergyPulseTimer = 0.28;
+        } else if (e2Delta <= -1) {
+          p2EnergyPulseKind = 'spend';
+          p2EnergyPulseTimer = 0.28;
+        }
+        if (p1EnergyPulseTimer > 0) {
+          p1EnergyPulseTimer = Math.max(0, p1EnergyPulseTimer - dt);
+          if (p1EnergyPulseTimer <= 0) p1EnergyPulseKind = 'none';
+        }
+        if (p2EnergyPulseTimer > 0) {
+          p2EnergyPulseTimer = Math.max(0, p2EnergyPulseTimer - dt);
+          if (p2EnergyPulseTimer <= 0) p2EnergyPulseKind = 'none';
+        }
+      } else if (state.roundPhase === 'intro') {
+        p1EnergyPulseKind = 'none';
+        p2EnergyPulseKind = 'none';
+        p1EnergyPulseTimer = 0;
+        p2EnergyPulseTimer = 0;
+      }
+      prevP1Energy = state.f1.energy;
+      prevP2Energy = state.f2.energy;
 
-      if (p1HpBarRef.current) p1HpBarRef.current.style.width = `${p1Pct}%`;
+      // Direct DOM bar & timer updates (zero React reconciliation at 60Hz!)
+      const p1Pct = getHealthFillPercent(state.f1.hp, state.f1.maxHp);
+      const p1GhostPct = getHealthFillPercent(state.f1.ghostHp, state.f1.maxHp);
+      const p2Pct = getHealthFillPercent(state.f2.hp, state.f2.maxHp);
+      const p2GhostPct = getHealthFillPercent(state.f2.ghostHp, state.f2.maxHp);
+
+      if (p1HpBarRef.current) {
+        p1HpBarRef.current.style.width = `${p1Pct}%`;
+        p1HpBarRef.current.dataset.hpTier = getHealthColorTier(state.f1.hp, state.f1.maxHp);
+        p1HpBarRef.current.dataset.hpCritical = String(isCriticalHealth(state.f1.hp, state.f1.maxHp));
+      }
       if (p1GhostBarRef.current) p1GhostBarRef.current.style.width = `${p1GhostPct}%`;
-      if (p2HpBarRef.current) p2HpBarRef.current.style.width = `${p2Pct}%`;
+      if (p2HpBarRef.current) {
+        p2HpBarRef.current.style.width = `${p2Pct}%`;
+        p2HpBarRef.current.dataset.hpTier = getHealthColorTier(state.f2.hp, state.f2.maxHp);
+        p2HpBarRef.current.dataset.hpCritical = String(isCriticalHealth(state.f2.hp, state.f2.maxHp));
+      }
       if (p2GhostBarRef.current) p2GhostBarRef.current.style.width = `${p2GhostPct}%`;
-      if (p1EnergyBarRef.current) p1EnergyBarRef.current.style.width = `${Math.round(state.f1.energy)}%`;
-      if (p2EnergyBarRef.current) p2EnergyBarRef.current.style.width = `${Math.round(state.f2.energy)}%`;
+      if (p1EnergyBarRef.current) {
+        p1EnergyBarRef.current.style.width = `${getEnergyFillPercent(state.f1.energy)}%`;
+        p1EnergyBarRef.current.dataset.energyFull = String(isEnergyFull(state.f1.energy));
+        p1EnergyBarRef.current.dataset.energyPulse = p1EnergyPulseKind;
+      }
+      if (p2EnergyBarRef.current) {
+        p2EnergyBarRef.current.style.width = `${getEnergyFillPercent(state.f2.energy)}%`;
+        p2EnergyBarRef.current.dataset.energyFull = String(isEnergyFull(state.f2.energy));
+        p2EnergyBarRef.current.dataset.energyPulse = p2EnergyPulseKind;
+      }
       if (timerTextRef.current) {
-        timerTextRef.current.textContent = String(Math.ceil(state.roundTimeLeft)).padStart(2, '0');
+        timerTextRef.current.textContent = formatMatchTimer(state.roundTimeLeft);
       }
 
       // Discrete HUD snapshot check
@@ -897,451 +1011,30 @@ export function FightArena({
           className="w-full h-full object-contain pixelated block"
         />
 
-        {/* Reference-Matched Arcade HUD Overlay (pointer-events: none) */}
-        <div className="absolute inset-0 pointer-events-none flex flex-col justify-between p-1.5 sm:p-4 md:p-5">
-          {/* TOP BAR: Portraits + Lime Green HP Bars + Centered Timer */}
-          <div className="flex items-start justify-between gap-1.5 sm:gap-4 w-full">
-            {/* P1 Cluster */}
-            <div className="flex items-start gap-1.5 sm:gap-2 flex-1 min-w-0 max-w-[44%]">
-              <div className="relative shrink-0 bg-[#140e1f] border-2 sm:border-[3px] border-[#09070d] shadow-[0_2px_0_#09070d] outline outline-2 outline-red-500">
-                <PixelPortrait characterId={p1Char} size={34} className="w-8 h-8 sm:w-16 sm:h-16" />
-              </div>
-
-              <div className="flex-1 min-w-0 pt-0.5 sm:pt-1">
-                {/* Health Bar Track */}
-                <div className="relative h-3.5 sm:h-6 bg-[#26222c] border-2 sm:border-[3px] border-[#09070d] shadow-[0_2px_0_#09070d]">
-                  <div
-                    ref={p1GhostBarRef}
-                    style={{ width: '100%' }}
-                    className="absolute inset-y-0 left-0 bg-red-500 transition-none"
-                  />
-                  <div
-                    ref={p1HpBarRef}
-                    style={{ width: '100%' }}
-                    className="absolute inset-y-0 left-0 bg-[#65e82a] border-r-2 border-white/70 transition-none"
-                  />
-                </div>
-
-                {/* Name + Round Win Pips */}
-                <div className="flex items-center justify-between mt-0.5 sm:mt-1 gap-1">
-                  <span className="font-arcade italic text-[9px] sm:text-sm md:text-base text-white arcade-stroke-sm truncate">
-                    {p1Def.name.toUpperCase()}{' '}
-                    <span className="hidden sm:inline">
-                      · {!p1Def.playerName || p1Def.name.toLowerCase() === p1Def.playerName.toLowerCase() ? '1P' : p1Def.playerName.toUpperCase()}
-                    </span>
-                  </span>
-                  <div className="flex items-center gap-0.5 sm:gap-1 shrink-0" aria-label={`Rounds vencidos P1: ${hud.p1Rounds}`}>
-                    {[0, 1].map((idx) => (
-                      <span
-                        key={idx}
-                        className={`w-3.5 h-3.5 sm:w-5 sm:h-5 flex items-center justify-center border border-[#09070d] sm:border-2 text-[8px] sm:text-[10px] font-arcade font-bold ${
-                          idx < hud.p1Rounds ? 'bg-amber-400 text-[#09070d]' : 'bg-[#1a1426] text-slate-600'
-                        }`}
-                      >
-                        V
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Center Arcade Timer & Round Indicator */}
-            <div className="flex flex-col items-center shrink-0 -mt-0.5 sm:-mt-1 px-0.5">
-              <div
-                ref={timerTextRef}
-                data-testid="round-timer"
-                className="font-arcade text-lg sm:text-4xl md:text-5xl text-white arcade-stroke font-mono-num leading-none"
-              >
-                99
-              </div>
-              <div className="text-[8px] sm:text-xs font-arcade text-amber-400 arcade-stroke-sm mt-0.5 whitespace-nowrap">
-                R{hud.roundNumber} {mode === 'arcade' ? `· ${arcadeStage}/${arcadeTotalStages}` : ''}
-              </div>
-            </div>
-
-            {/* P2 / CPU Cluster */}
-            <div className="flex items-start gap-1.5 sm:gap-2 flex-1 min-w-0 max-w-[44%] flex-row-reverse">
-              <div className="relative shrink-0 bg-[#140e1f] border-2 sm:border-[3px] border-[#09070d] shadow-[0_2px_0_#09070d] outline outline-2 outline-amber-400">
-                <PixelPortrait characterId={p2Char} flip size={34} className="w-8 h-8 sm:w-16 sm:h-16" />
-              </div>
-
-              <div className="flex-1 min-w-0 pt-0.5 sm:pt-1">
-                {/* Mirrored Health Bar Track */}
-                <div className="relative h-3.5 sm:h-6 bg-[#26222c] border-2 sm:border-[3px] border-[#09070d] shadow-[0_2px_0_#09070d]">
-                  <div
-                    ref={p2GhostBarRef}
-                    style={{ width: '100%' }}
-                    className="absolute inset-y-0 right-0 bg-red-500 transition-none"
-                  />
-                  <div
-                    ref={p2HpBarRef}
-                    style={{ width: '100%' }}
-                    className="absolute inset-y-0 right-0 bg-[#65e82a] border-l-2 border-white/70 transition-none"
-                  />
-                </div>
-
-                {/* Mirrored Name + Round Pips */}
-                <div className="flex items-center justify-between flex-row-reverse mt-0.5 sm:mt-1 gap-1">
-                  <span className="font-arcade italic text-[9px] sm:text-sm md:text-base text-white arcade-stroke-sm truncate">
-                    {p2Def.name.toUpperCase()}{' '}
-                    <span className="hidden sm:inline">
-                      · {mode === 'arcade' ? 'IA' : !p2Def.playerName || p2Def.name.toLowerCase() === p2Def.playerName.toLowerCase() ? '2P' : p2Def.playerName.toUpperCase()}
-                    </span>
-                  </span>
-                  <div className="flex items-center gap-0.5 sm:gap-1 shrink-0" aria-label={`Rounds vencidos P2: ${hud.p2Rounds}`}>
-                    {[0, 1].map((idx) => (
-                      <span
-                        key={idx}
-                        className={`w-3.5 h-3.5 sm:w-5 sm:h-5 flex items-center justify-center border border-[#09070d] sm:border-2 text-[8px] sm:text-[10px] font-arcade font-bold ${
-                          idx < hud.p2Rounds ? 'bg-amber-400 text-[#09070d]' : 'bg-[#1a1426] text-slate-600'
-                        }`}
-                      >
-                        V
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* CENTER CALLOUTS: Combo Counters & Round Banner */}
-          <div className="relative flex-1 flex items-center justify-center">
-            {hud.p1Combo >= 2 && (
-              <div className="absolute left-3 top-6 font-arcade text-amber-300 text-sm sm:text-xl arcade-stroke">
-                {hud.p1Combo} HITS COMBO!
-              </div>
-            )}
-            {hud.p2Combo >= 2 && (
-              <div className="absolute right-3 top-6 font-arcade text-red-400 text-sm sm:text-xl arcade-stroke">
-                {hud.p2Combo} HITS COMBO!
-              </div>
-            )}
-
-            {hud.roundBannerText && (
-              <div
-                className={`flex flex-col items-center gap-2 text-center px-4 ${
-                  hud.roundPhase === 'finisher' ? '-translate-y-8 sm:-translate-y-14' : ''
-                }`}
-              >
-                <div
-                  data-testid="round-banner"
-                  className="font-arcade text-xl sm:text-4xl md:text-5xl text-amber-400 arcade-stroke tracking-wider"
-                >
-                  {hud.roundBannerText}
-                </div>
-                {hud.roundPhase === 'finisher' && winnerDef && (
-                  <p
-                    data-testid="finisher-victory-quote"
-                    className="animate-victory-quote max-w-xl bg-[#09070d]/85 border border-amber-400/70 px-3 py-1.5 text-xs sm:text-sm md:text-base text-amber-200 italic arcade-stroke-sm shadow-lg"
-                  >
-                    “{winnerDef.victoryQuote.replace(/^[“"]|[”"]$/g, '')}”
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* BOTTOM BAR: Cyan Special Energy Gauges + Utility Controls */}
-          <div className="flex items-end justify-between gap-2 sm:gap-3 w-full">
-            {/* P1 Special Meter */}
-            <div className="w-[34%] sm:w-[38%] max-w-[340px]">
-              {( (p1Char === 'dono' && (hud.p1DonoCamoTenths > 0 || hud.p1DonoSpeedTenths > 0 || hud.p1DonoEnergyFlash)) ||
-                (p1Char === 'adao' && (hud.p1AdaoChargePct > 0 || Boolean(hud.p1AdaoCopiedName))) ||
-                hud.p1SpecialLockSec > 0 ||
-                hud.p1PoisonSec > 0 ||
-                hud.p1BleedSec > 0 ||
-                hud.p1VulnerableSec > 0 ) && (
-                <div className="hidden sm:flex flex-wrap items-center gap-1.5 text-[10px] font-bold arcade-stroke-sm mb-1">
-                  {p1Char === 'adao' && hud.p1AdaoChargePct > 0 && (
-                    <span data-testid="p1-adao-charge" className="whitespace-nowrap text-purple-200 bg-purple-950/95 px-1.5 py-0.5 border border-purple-400">
-                      CARREGANDO {hud.p1AdaoChargePct}%
-                    </span>
-                  )}
-                  {p1Char === 'adao' && hud.p1AdaoCopiedName && (
-                    <span data-testid="p1-adao-copy" className="whitespace-nowrap text-red-200 bg-red-950/90 px-1.5 py-0.5 border border-red-400">
-                      CÓPIA: {hud.p1AdaoCopiedName.toUpperCase()}
-                    </span>
-                  )}
-                  {p1Char === 'dono' && hud.p1DonoCamoTenths > 0 && (
-                    <span data-testid="p1-dono-camo" className="whitespace-nowrap text-slate-100 bg-slate-800/90 px-1.5 py-0.5 border border-slate-400">
-                      CAMUFLAGEM {(hud.p1DonoCamoTenths / 10).toFixed(1)}s
-                    </span>
-                  )}
-                  {p1Char === 'dono' && hud.p1DonoSpeedTenths > 0 && (
-                    <span data-testid="p1-dono-speed" className="whitespace-nowrap text-emerald-200 bg-emerald-950/90 px-1.5 py-0.5 border border-emerald-400">
-                      1.5x VEL {(hud.p1DonoSpeedTenths / 10).toFixed(1)}s
-                    </span>
-                  )}
-                  {p1Char === 'dono' && hud.p1DonoEnergyFlash && (
-                    <span data-testid="p1-dono-atividade" className="whitespace-nowrap text-fuchsia-200 bg-purple-950/90 px-1.5 py-0.5 border border-purple-400">
-                      ATIVIDADE +25%
-                    </span>
-                  )}
-                  {hud.p1SpecialLockSec > 0 && (
-                    <span data-testid="p1-special-lock" className="whitespace-nowrap text-sky-200 bg-sky-900/80 px-1.5 py-0.5 border border-cyan-400">
-                      BLOQUEADO {hud.p1SpecialLockSec}s
-                    </span>
-                  )}
-                  {hud.p1PoisonSec > 0 && (
-                    <span data-testid="p1-poison-status" className="whitespace-nowrap text-fuchsia-200 bg-purple-950/90 px-1.5 py-0.5 border border-fuchsia-400">
-                      ENVENENADO {hud.p1PoisonSec}s
-                    </span>
-                  )}
-                  {hud.p1BleedSec > 0 && (
-                    <span data-testid="p1-bleed-status" className="whitespace-nowrap text-red-200 bg-red-950/95 px-1.5 py-0.5 border border-red-400">
-                      SANGRAMENTO {hud.p1BleedSec}s
-                    </span>
-                  )}
-                  {hud.p1VulnerableSec > 0 && (
-                    <span data-testid="p1-vulnerable-status" className="whitespace-nowrap text-rose-200 bg-rose-950/95 px-1.5 py-0.5 border border-rose-400">
-                      VULNERÁVEL +30%
-                    </span>
-                  )}
-                </div>
-              )}
-              <div className="hidden sm:flex items-center justify-between gap-2 text-[10px] font-bold text-cyan-300 arcade-stroke-sm mb-0.5">
-                <span className="flex items-center gap-1.5 whitespace-nowrap">
-                  <span>ENERGIA ESPECIAL</span>
-                  {p1Char === 'troll' && hud.p1FurySec > 0 && (
-                    <span data-testid="p1-fury-status" className="text-red-400 font-arcade">
-                      · FÚRIA {hud.p1FurySec}s
-                    </span>
-                  )}
-                  {p1Char === 'troll' && hud.p1FurySec <= 0 && hud.p1FuryCooldownSec > 0 && (
-                    <span data-testid="p1-fury-status" className="text-amber-300">
-                      · RECARGA {hud.p1FuryCooldownSec}s
-                    </span>
-                  )}
-                  {p1Char === 'tesla' && (
-                    <span
-                      data-testid="p1-cage-counter"
-                      className={hud.p1CageUses >= 2 ? 'text-rose-400 font-bold' : 'text-amber-300 font-bold'}
-                    >
-                      · GAIOLA {hud.p1CageUses}/2
-                    </span>
-                  )}
-                  {p1Char === 'dono' && (
-                    <span
-                      data-testid="p1-dono-ammo"
-                      className={
-                        hud.p1DonoReloadTenths > 0
-                          ? 'text-amber-300 bg-amber-950/90 px-1 border border-amber-400 font-bold'
-                          : 'text-amber-200 font-bold'
-                      }
-                    >
-                      {hud.p1DonoReloadTenths > 0
-                        ? `· RECARGA ${(hud.p1DonoReloadTenths / 10).toFixed(1)}s`
-                        : `· PISTOLA ${hud.p1DonoAmmo}/5`}
-                    </span>
-                  )}
-                  {p1Char === 'jack' && (
-                    <span
-                      data-testid="p1-jack-knives"
-                      className={
-                        hud.p1JackKnives >= 8
-                          ? 'text-red-300 bg-red-950/90 px-1 border border-red-400 font-bold'
-                          : 'text-purple-200 font-bold'
-                      }
-                    >
-                      · FACAS {hud.p1JackKnives}/8
-                    </span>
-                  )}
-                </span>
-                <span className="whitespace-nowrap shrink-0">{mode === 'arcade' ? '1·2·3·4 / R·T·Y·U' : 'R · T · Y · U'}</span>
-              </div>
-              {p1Char === 'dono' && (
-                <div className="flex sm:hidden items-center gap-1 text-[8px] font-bold mb-0.5">
-                  <span className={hud.p1DonoReloadTenths > 0 ? 'text-amber-300' : 'text-amber-200'}>
-                    {hud.p1DonoReloadTenths > 0
-                      ? `RECARGA ${(hud.p1DonoReloadTenths / 10).toFixed(1)}s`
-                      : `PISTOLA ${hud.p1DonoAmmo}/5`}
-                  </span>
-                  {hud.p1DonoCamoTenths > 0 && <span className="text-slate-200">· CAMO</span>}
-                  {hud.p1DonoSpeedTenths > 0 && <span className="text-emerald-300">· 1.5x</span>}
-                </div>
-              )}
-              <div className="relative h-2.5 sm:h-4 bg-[#140e1f] border-2 border-[#09070d] shadow-[0_2px_0_#09070d]">
-                <div
-                  ref={p1EnergyBarRef}
-                  style={{ width: '50%' }}
-                  className="absolute inset-y-0 left-0 bg-cyan-400 transition-none"
-                />
-                <div className="absolute inset-0 grid grid-cols-4 pointer-events-none">
-                  <span className="border-r border-[#09070d]/70" />
-                  <span className="border-r border-[#09070d]/70" />
-                  <span className="border-r border-[#09070d]/70" />
-                  <span />
-                </div>
-              </div>
-            </div>
-
-            {/* Center Utility Controls (pointer-events: auto) */}
-            <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 pb-0.5">
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onToggleMute();
-                }}
-                aria-label={muted ? 'Ativar áudio' : 'Silenciar áudio'}
-                className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center bg-[#140e1f]/90 border-2 border-[#09070d] text-slate-200 hover:text-amber-300 cursor-pointer"
-              >
-                {muted ? <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  setShowTouch((v) => !v);
-                }}
-                aria-label="Alternar controles na tela"
-                title="Controles na tela"
-                className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center border-2 border-[#09070d] cursor-pointer ${
-                  showTouch ? 'bg-amber-500 text-[#09070d]' : 'bg-[#140e1f]/90 text-slate-200 hover:text-amber-300'
-                }`}
-              >
-                <Gamepad2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              </button>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  syncPaused(!pausedRef.current);
-                }}
-                aria-label="Pausar combate"
-                className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center bg-[#140e1f]/90 border-2 border-[#09070d] text-slate-200 hover:text-amber-300 cursor-pointer"
-              >
-                <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              </button>
-            </div>
-
-            {/* P2 Special Meter */}
-            <div className="w-[34%] sm:w-[38%] max-w-[340px]">
-              {( (p2Char === 'dono' && (hud.p2DonoCamoTenths > 0 || hud.p2DonoSpeedTenths > 0 || hud.p2DonoEnergyFlash)) ||
-                (p2Char === 'adao' && (hud.p2AdaoChargePct > 0 || Boolean(hud.p2AdaoCopiedName))) ||
-                hud.p2SpecialLockSec > 0 ||
-                hud.p2PoisonSec > 0 ||
-                hud.p2BleedSec > 0 ||
-                hud.p2VulnerableSec > 0 ) && (
-                <div className="hidden sm:flex flex-wrap justify-end items-center gap-1.5 text-[10px] font-bold arcade-stroke-sm mb-1">
-                  {hud.p2VulnerableSec > 0 && (
-                    <span data-testid="p2-vulnerable-status" className="whitespace-nowrap text-rose-200 bg-rose-950/95 px-1.5 py-0.5 border border-rose-400">
-                      VULNERÁVEL +30%
-                    </span>
-                  )}
-                  {hud.p2BleedSec > 0 && (
-                    <span data-testid="p2-bleed-status" className="whitespace-nowrap text-red-200 bg-red-950/95 px-1.5 py-0.5 border border-red-400">
-                      SANGRAMENTO {hud.p2BleedSec}s
-                    </span>
-                  )}
-                  {hud.p2PoisonSec > 0 && (
-                    <span data-testid="p2-poison-status" className="whitespace-nowrap text-fuchsia-200 bg-purple-950/90 px-1.5 py-0.5 border border-fuchsia-400">
-                      ENVENENADO {hud.p2PoisonSec}s
-                    </span>
-                  )}
-                  {hud.p2SpecialLockSec > 0 && (
-                    <span data-testid="p2-special-lock" className="whitespace-nowrap text-sky-200 bg-sky-900/80 px-1.5 py-0.5 border border-cyan-400">
-                      BLOQUEADO {hud.p2SpecialLockSec}s
-                    </span>
-                  )}
-                  {p2Char === 'adao' && hud.p2AdaoChargePct > 0 && (
-                    <span data-testid="p2-adao-charge" className="whitespace-nowrap text-purple-200 bg-purple-950/95 px-1.5 py-0.5 border border-purple-400">
-                      CARREGANDO {hud.p2AdaoChargePct}%
-                    </span>
-                  )}
-                  {p2Char === 'adao' && hud.p2AdaoCopiedName && (
-                    <span data-testid="p2-adao-copy" className="whitespace-nowrap text-red-200 bg-red-950/90 px-1.5 py-0.5 border border-red-400">
-                      CÓPIA: {hud.p2AdaoCopiedName.toUpperCase()}
-                    </span>
-                  )}
-                  {p2Char === 'dono' && hud.p2DonoEnergyFlash && (
-                    <span data-testid="p2-dono-atividade" className="whitespace-nowrap text-fuchsia-200 bg-purple-950/90 px-1.5 py-0.5 border border-purple-400">
-                      ATIVIDADE +25%
-                    </span>
-                  )}
-                  {p2Char === 'dono' && hud.p2DonoSpeedTenths > 0 && (
-                    <span data-testid="p2-dono-speed" className="whitespace-nowrap text-emerald-200 bg-emerald-950/90 px-1.5 py-0.5 border border-emerald-400">
-                      1.5x VEL {(hud.p2DonoSpeedTenths / 10).toFixed(1)}s
-                    </span>
-                  )}
-                  {p2Char === 'dono' && hud.p2DonoCamoTenths > 0 && (
-                    <span data-testid="p2-dono-camo" className="whitespace-nowrap text-slate-100 bg-slate-800/90 px-1.5 py-0.5 border border-slate-400">
-                      CAMUFLAGEM {(hud.p2DonoCamoTenths / 10).toFixed(1)}s
-                    </span>
-                  )}
-                </div>
-              )}
-              <div className="hidden sm:flex items-center justify-between gap-2 text-[10px] font-bold text-cyan-300 arcade-stroke-sm mb-0.5">
-                <span className="whitespace-nowrap shrink-0">4 · 5 · 6 · 7</span>
-                <span className="flex items-center gap-1.5 whitespace-nowrap">
-                  {p2Char === 'tesla' && (
-                    <span
-                      data-testid="p2-cage-counter"
-                      className={hud.p2CageUses >= 2 ? 'text-rose-400 font-bold' : 'text-amber-300 font-bold'}
-                    >
-                      GAIOLA {hud.p2CageUses}/2 ·
-                    </span>
-                  )}
-                  {p2Char === 'troll' && hud.p2FurySec > 0 && (
-                    <span data-testid="p2-fury-status" className="text-red-400 font-arcade">
-                      FÚRIA {hud.p2FurySec}s ·
-                    </span>
-                  )}
-                  {p2Char === 'dono' && (
-                    <span
-                      data-testid="p2-dono-ammo"
-                      className={
-                        hud.p2DonoReloadTenths > 0
-                          ? 'text-amber-300 bg-amber-950/90 px-1 border border-amber-400 font-bold'
-                          : 'text-amber-200 font-bold'
-                      }
-                    >
-                      {hud.p2DonoReloadTenths > 0
-                        ? `RECARGA ${(hud.p2DonoReloadTenths / 10).toFixed(1)}s ·`
-                        : `PISTOLA ${hud.p2DonoAmmo}/5 ·`}
-                    </span>
-                  )}
-                  {p2Char === 'jack' && (
-                    <span
-                      data-testid="p2-jack-knives"
-                      className={
-                        hud.p2JackKnives >= 8
-                          ? 'text-red-300 bg-red-950/90 px-1 border border-red-400 font-bold'
-                          : 'text-purple-200 font-bold'
-                      }
-                    >
-                      FACAS {hud.p2JackKnives}/8 ·
-                    </span>
-                  )}
-                  {p2Char === 'troll' && hud.p2FurySec <= 0 && hud.p2FuryCooldownSec > 0 && (
-                    <span data-testid="p2-fury-status" className="text-amber-300">
-                      RECARGA {hud.p2FuryCooldownSec}s ·
-                    </span>
-                  )}
-                  <span>ENERGIA ESPECIAL</span>
-                </span>
-              </div>
-              <div className="relative h-2.5 sm:h-4 bg-[#140e1f] border-2 border-[#09070d] shadow-[0_2px_0_#09070d]">
-                <div
-                  ref={p2EnergyBarRef}
-                  style={{ width: '50%' }}
-                  className="absolute inset-y-0 right-0 bg-cyan-400 transition-none"
-                />
-                <div className="absolute inset-0 grid grid-cols-4 pointer-events-none">
-                  <span className="border-r border-[#09070d]/70" />
-                  <span className="border-r border-[#09070d]/70" />
-                  <span className="border-r border-[#09070d]/70" />
-                  <span />
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        {/* Slanted Combat HUD Overlay (pointer-events: none) */}
+        <CombatHud
+          mode={mode}
+          p1Char={p1Char}
+          p2Char={p2Char}
+          p1Def={p1Def}
+          p2Def={p2Def}
+          winnerDef={winnerDef}
+          arcadeStage={arcadeStage}
+          arcadeTotalStages={arcadeTotalStages}
+          muted={muted}
+          showTouch={showTouch}
+          hud={hud}
+          p1HpBarRef={p1HpBarRef}
+          p1GhostBarRef={p1GhostBarRef}
+          p2HpBarRef={p2HpBarRef}
+          p2GhostBarRef={p2GhostBarRef}
+          p1EnergyBarRef={p1EnergyBarRef}
+          p2EnergyBarRef={p2EnergyBarRef}
+          timerTextRef={timerTextRef}
+          onToggleMute={onToggleMute}
+          onToggleTouch={() => setShowTouch((v) => !v)}
+          onTogglePause={() => syncPaused(!pausedRef.current)}
+        />
       </div>
 
       {/* ON-SCREEN TOUCH CONTROLS (Shown on mobile/touch or when toggled) */}
@@ -1538,76 +1231,110 @@ export function FightArena({
                   router={combatRouterRef.current}
                   combatPaused={isPaused}
                   compact
+                  onControllerChange={() => {
+                    setP1GamepadActive(
+                      (combatRouterRef.current?.usesGamepad(1) || combatRouterRef.current?.usesMobile(1)) ?? false
+                    );
+                    heldCodesRef.current.clear();
+                    refreshControllerUi();
+                  }}
                 />
               </div>
               {(controllerUi?.availableSessions.length ?? 0) === 0 ? (
-                <p className="text-slate-500">Nenhum gamepad detectado.</p>
+                <div className="mb-2 space-y-1.5">
+                  <p className="text-slate-400">
+                    Nenhum gamepad detectado. Se o controle Xbox ou PS5 já estiver pareado via Bluetooth, pressione
+                    qualquer botão no controle para ativá-lo.
+                  </p>
+                </div>
               ) : (
                 <ul className="space-y-1 mb-2 max-h-28 overflow-y-auto">
-                  {controllerUi?.availableSessions.map((s) => (
-                    <li key={s.sessionId} className="flex flex-wrap items-center gap-2">
-                      <span className="truncate flex-1 min-w-0">{s.label}</span>
-                      {!s.profileAccepted && !s.recommendedModern && (
-                        <span className="text-rose-300 text-[10px]">configurar perfil</span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const rt = getInstalledInputRuntime();
-                          const rec = rt
-                            ?.getView()
-                            .registry.sessions.find((r) => r.sessionId === s.sessionId);
-                          if (rec) setConfigSession(rec);
-                        }}
-                        className="px-2 py-0.5 border border-amber-600/60 text-[10px] uppercase cursor-pointer"
-                      >
-                        Configurar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!s.profileAccepted}
-                        onClick={() => {
-                          const rt = getInstalledInputRuntime();
-                          const reg = rt?.getView().registry;
-                          if (!reg || !combatRouterRef.current) return;
-                          if (combatRouterRef.current.queueGamepadAssignment(1, s.sessionId, reg)) {
-                            setPendingAssignSession(s.sessionId);
-                          }
-                        }}
-                        className="px-2 py-0.5 border border-[#493769] bg-[#221836] hover:bg-[#2d2047] disabled:opacity-40 cursor-pointer"
-                      >
-                        P1
-                      </button>
-                      {mode !== 'arcade' && (
+                  {controllerUi?.availableSessions.map((s) => {
+                    const isP1 = controllerUi.p1.source === 'gamepad' && controllerUi.p1.sessionId === s.sessionId;
+                    const isP2 = controllerUi.p2.source === 'gamepad' && controllerUi.p2.sessionId === s.sessionId;
+                    const assignSlotImmediate = (slot: 1 | 2) => {
+                      const rt = getInstalledInputRuntime();
+                      const reg = rt?.getView().registry;
+                      const router = combatRouterRef.current;
+                      if (!reg || !router) return;
+                      if (router.queueGamepadAssignment(slot, s.sessionId, reg) && router.confirmPendingAssignment(reg)) {
+                        setSlotInputModePreference(slot, 'auto');
+                        setP1GamepadActive(router.usesGamepad(1) || router.usesMobile(1));
+                        heldCodesRef.current.clear();
+                        router.clearKeyboardQueues(keyboardQueuesRef.current);
+                        refreshControllerUi();
+                      }
+                    };
+                    return (
+                      <li key={s.sessionId} className="flex flex-wrap items-center gap-2">
+                        <span className="truncate flex-1 min-w-0">{s.label}</span>
+                        {!s.profileAccepted && !s.recommendedModern && (
+                          <span className="text-rose-300 text-[10px]">configurar perfil</span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const rt = getInstalledInputRuntime();
+                            const rec = rt
+                              ?.getView()
+                              .registry.sessions.find((r) => r.sessionId === s.sessionId);
+                            if (rec) setConfigSession(rec);
+                          }}
+                          className="px-2 py-0.5 border border-amber-600/60 text-[10px] uppercase cursor-pointer"
+                        >
+                          Configurar
+                        </button>
                         <button
                           type="button"
                           disabled={!s.profileAccepted}
-                          onClick={() => {
-                            const rt = getInstalledInputRuntime();
-                            const reg = rt?.getView().registry;
-                            if (!reg || !combatRouterRef.current) return;
-                            if (combatRouterRef.current.queueGamepadAssignment(2, s.sessionId, reg)) {
-                              setPendingAssignSession(s.sessionId);
-                            }
-                          }}
-                          className="px-2 py-0.5 border border-[#493769] bg-[#221836] hover:bg-[#2d2047] disabled:opacity-40 cursor-pointer"
+                          onClick={() => assignSlotImmediate(1)}
+                          className={`px-2 py-0.5 border disabled:opacity-40 cursor-pointer ${
+                            isP1
+                              ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                              : 'border-[#493769] bg-[#221836] hover:bg-[#2d2047]'
+                          }`}
                         >
-                          P2
+                          P1
                         </button>
-                      )}
-                    </li>
-                  ))}
+                        {mode !== 'arcade' && (
+                          <button
+                            type="button"
+                            disabled={!s.profileAccepted}
+                            onClick={() => assignSlotImmediate(2)}
+                            className={`px-2 py-0.5 border disabled:opacity-40 cursor-pointer ${
+                              isP2
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                                : 'border-[#493769] bg-[#221836] hover:bg-[#2d2047]'
+                            }`}
+                          >
+                            P2
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => {
+                    getInstalledInputRuntime()?.pollImmediate();
+                    refreshControllerUi();
+                  }}
+                  className="px-2 py-1 border border-amber-500/60 bg-amber-950/30 text-amber-200 text-[10px] uppercase cursor-pointer"
+                >
+                  Verificar controles
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
                     combatRouterRef.current?.assignKeyboard(1);
-                    setP1GamepadActive(false);
-                    setPendingAssignSession(null);
-                    const rt = getInstalledInputRuntime();
-                    setControllerUi(combatRouterRef.current?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
+                    setSlotInputModePreference(1, 'keyboard');
+                    setP1GamepadActive(
+                      (combatRouterRef.current?.usesGamepad(1) || combatRouterRef.current?.usesMobile(1)) ?? false
+                    );
+                    refreshControllerUi();
                   }}
                   className="px-2 py-1 border border-[#493769] bg-[#221836] text-[10px] uppercase cursor-pointer"
                 >
@@ -1618,33 +1345,12 @@ export function FightArena({
                     type="button"
                     onClick={() => {
                       combatRouterRef.current?.assignKeyboard(2);
-                      setPendingAssignSession(null);
-                      const rt = getInstalledInputRuntime();
-                      setControllerUi(combatRouterRef.current?.getPublicView(rt?.getView()?.registry ?? null) ?? null);
+                      setSlotInputModePreference(2, 'keyboard');
+                      refreshControllerUi();
                     }}
                     className="px-2 py-1 border border-[#493769] bg-[#221836] text-[10px] uppercase cursor-pointer"
                   >
                     P2 Teclado
-                  </button>
-                )}
-                {pendingAssignSession && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const rt = getInstalledInputRuntime();
-                      const reg = rt?.getView().registry;
-                      if (reg && combatRouterRef.current?.confirmPendingAssignment(reg)) {
-                        setP1GamepadActive(
-                          combatRouterRef.current.usesGamepad(1) || combatRouterRef.current.usesMobile(1)
-                        );
-                        setPendingAssignSession(null);
-                        heldCodesRef.current.clear();
-                        setControllerUi(combatRouterRef.current.getPublicView(reg));
-                      }
-                    }}
-                    className="px-2 py-1 border border-amber-500 bg-amber-600/20 text-amber-200 text-[10px] uppercase cursor-pointer"
-                  >
-                    Confirmar atribuição
                   </button>
                 )}
               </div>
@@ -1664,17 +1370,15 @@ export function FightArena({
                   mode={mode}
                   onClose={() => {
                     setConfigSession(null);
-                    const rt = getInstalledInputRuntime();
-                    setControllerUi(
-                      combatRouterRef.current?.getPublicView(rt?.getView()?.registry ?? null) ?? null
-                    );
+                    refreshControllerUi();
                   }}
                   onApplied={() => {
                     setP1GamepadActive(
-      (combatRouterRef.current?.usesGamepad(1) || combatRouterRef.current?.usesMobile(1)) ?? false
-    );
+                      (combatRouterRef.current?.usesGamepad(1) || combatRouterRef.current?.usesMobile(1)) ?? false
+                    );
                     heldCodesRef.current.clear();
                     combatRouterRef.current?.clearKeyboardQueues(keyboardQueuesRef.current);
+                    refreshControllerUi();
                   }}
                 />
               )}

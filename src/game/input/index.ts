@@ -12,6 +12,8 @@ export type {
 export {
   createBrowserGamepadSource,
   createMockGamepadSource,
+  formatGamepadDisplayName,
+  normalizeBrowserGamepad,
   normalizeRawGamepad,
   type GamepadSource,
   type RawGamepadData,
@@ -60,6 +62,7 @@ export {
   validateProfile,
   validateProfileForSnapshot,
   recommendModernProfile,
+  recommendCompatibleFallbackProfile,
   canOperateWithoutStart,
 } from './profiles/validation';
 
@@ -145,6 +148,15 @@ export { bindingFieldsForKind, createEmptyDraft, fieldLabel, type BindingField }
 export {
   savedProfileToLogicalOptions,
   logicalOptionsFromDraft,
+  INPUT_PREFS_STORAGE_KEY,
+  loadInputPreferences,
+  saveInputPreferences,
+  setSlotInputModePreference,
+  setSavedProfileForDevice,
+  getSavedProfileIdForDevice,
+  resolveSavedProfileForDevice,
+  type SlotPreferredMode,
+  type InputPreferencesV1,
 } from './inputPersistence';
 
 export { applyDirectionCapture, isDirectionCaptureField, type DirectionCaptureField } from './directionCaptureApply';
